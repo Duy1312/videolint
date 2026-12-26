@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: superpowers:executing-plans. Execution method: native, one session.
 
-**Goal:** `uvx videolint fix clip.mp4` repairs a vertical video and shows the repair.
+**Goal:** one command, `videolint fix clip.mp4`, repairs a vertical video and shows the repair.
 
 **Architecture:** probe + sample frames -> detect three problems -> build one ffmpeg encode with all fixes -> re-detect on the output -> optional comparison clip. ffmpeg is the only renderer; Python never touches full-size frames.
 
@@ -44,7 +44,7 @@ def read_text(samples, min_height=0.012) -> list[TextBox] # samples carry (t, fr
 def overlay_text(boxes, look_again) -> list[TextBox]
 # reframe.py
 @dataclass(frozen=True) class Transform: scale:float; x:float; y:float   # .apply(rect), .invert(rect), .pixels(w,h)
-def solve(rects: list[Rect], zones: list[Rect]) -> Transform | None
+def solve(rects: list[Rect], zones: list[Rect], size: tuple[int,int]) -> Transform | None
 def filtergraph(t: Transform, w:int, h:int, src:str, out:str) -> str
 # audio.py
 @dataclass(frozen=True) class Loudness: lufs:float; peak:float; lra:float; thresh:float; offset:float
@@ -63,18 +63,18 @@ def make_comparison(before, after, out, analysis, lines: list[str]) -> None
 
 ## Decision rules (one definition, used everywhere)
 - **Covered:** more than 10 % of a text box's area lies under the union of the selected platforms' zones (default: all three). `check`, `fix`, the retry and the verification all use `is_covered`. The solver is stricter: every kept text box must touch no zone at all.
-- **Kept text:** OCR score >= 0.6, >= 2 characters, height >= 1.2 % of the frame (times the transform scale when reading an output, so shrunk text is still tracked). Calibrated in Task 1 against the stored OCR of the real videos; print what is dropped and look at it.
-- **Overlay or scene?** Text whose line (vertical centre within 0.025, horizontal overlap) appears in another sample is kept. Text seen in a single sample is looked up in the frame 0.2 s later (or earlier at the end): same place within 0.01 -> kept (short caption); moved or gone -> dropped (sign in a moving shot).
-- **Sampling:** evenly spaced, at least 6 samples, 2 per second, at most 90. Each sample keeps a neighbour frame 0.2 s away for the rule above. Above 90 s a caption shorter than the step can be missed; the report prints the step.
-- **Black frame:** the brightest pixel at 540 px wide is below 80/255. The opening is the leading run of such frames, decoded frame by frame over the first 2.5 s. Any readable text, however small, makes a frame not black. Runs above 2.0 s, and all-black clips, are reported but not changed.
-- **Trim or hold:** trim only when the audio over the opening is digital silence (peak <= -70 dBFS) or there is no audio; otherwise hold the first visible frame and keep the timeline.
-- **Loudness:** both loudnorm passes use I=-14, TP=-1.5, LRA=11; the second is fed the measured values. Triggered when LUFS is outside [-16,-12] or peak > -1. No audio, silent (peak -inf) and unmeasurable (peak finite, LUFS -inf, e.g. 0.2 s of sound) are three different notes, none is a failure. The final file is measured again; still outside -> problem remains, exit 1.
-- **Solver:** first with a 0.008 margin around text; if no scale >= 0.70 works, again with no margin. Feasibility is tested on the pixel-rounded transform that ffmpeg will use.
-- **Retry:** boxes still covered on the output are mapped back to input space (inverse transform, plus trimmed seconds), added to the constraints, and the original input is rendered again, once. The final file is always the one verified, on frames half a step away from those used to solve.
-- **Verified:** covered = 0 AND at least 60 % as many text boxes per frame as in the input. Fewer -> "could not confirm", exit 1.
+- **Kept text:** OCR score >= 0.6, >= 2 characters, height >= 1.2 % of the frame (times the transform scale when reading an output, so shrunk text is still tracked). Calibrated at the Task 1 checkpoint on fresh raw OCR of short pieces of the real videos (score and drop reason logged), looking at both kept and dropped boxes.
+- **Overlay or scene?** Text whose line (vertical centre within 0.025, horizontal overlap) appears in another sample is kept. Text seen in a single sample is looked up 0.2 s before and 0.2 s after (clamped to the clip, distinct frames only): same place within 0.01 in either -> kept (short caption); otherwise dropped (sign in a moving shot).
+- **Sampling:** evenly spaced, at least 6 samples, 2 per second, at most 90, so the step grows above 45 s (0.67 s at 60 s, 2 s at 180 s). A caption shorter than the step can be missed; the JSON carries the step. Each sample keeps its two neighbour frames for the rule above.
+- **Black frame:** the brightest pixel at 540 px wide is below 80/255. The opening is the leading run of such frames, decoded frame by frame over the first 2.5 s. OCR then reads the last frames of the run and one in the middle: any text (no size or repeat filter) ends the run before it. Runs above 2.0 s, and all-black clips, are reported but not changed.
+- **Trim or hold:** trim only when every audio sample over the opening is exactly zero, or there is no audio there; otherwise hold the first visible frame and keep the timeline.
+- **Loudness:** both loudnorm passes use I=-14, TP=-1.5, LRA=11; the second is fed the measured values. Triggered when LUFS is outside [-16,-12] or peak > -1. LUFS -inf with a finite peak (e.g. 0.2 s of sound): no loudnorm; if peak > -1 a plain gain brings it to -1.5, else a note. No audio and silent are notes. Non-finite numbers are `null` in JSON. The final file is measured again; still outside -> problem remains, exit 1.
+- **Solver:** gets the display size and tests the pixel-rounded transform that ffmpeg will use. First with a 0.008 margin around text; if no scale >= 0.70 works, again with no margin.
+- **Retry:** boxes still covered on the output are mapped back to input space (inverse transform, plus trimmed seconds), added to the constraints, and the original input is rendered again, once. The final file is always the one verified: first at half a step from the solving samples, after a retry at a quarter step, so no verification frame was used to solve.
+- **Verified:** covered = 0, AND every line of text that was covered in the input (grouped by vertical centre) is read again at its new place on the output (its own sample times are added to the frames), AND at least 60 % as many boxes per frame overall. Otherwise "could not confirm", exit 1.
 - **Timeline:** `-fps_mode passthrough -enc_time_base demux`; tests compare decoded PTS, not frame counts.
-- **Paths:** before any work, resolve input, output and comparison (`Path.resolve`, `samefile` when they exist, case-folded compare otherwise). Any two equal -> exit 2, also with `--force`. Existing targets -> exit 2 unless `--force`. Each file is rendered to a temp name in the target folder and published with `os.replace`. If the comparison fails, the fixed video stays, the message says so, exit 1. `demo` follows the same rules.
-- **Comparison window:** text fixed -> the up to 8 s with most covered samples; only the opening fixed -> from 0; only loudness fixed -> no comparison, say why. "After" is offset by the trimmed seconds. The outline follows the sampled boxes over time. The side text lists only verified fixes.
+- **Paths:** before any work, resolve input, output and comparison (`Path.resolve`, `samefile` when they exist, case-folded compare otherwise). Any two equal -> exit 2, also with `--force`. Existing targets -> exit 2 unless `--force`. Each file is rendered to a temp name in the target folder. With `--force` it is published by `os.replace`; without, by an operation that fails when the target exists (`os.rename` on Windows, `os.link` + unlink elsewhere). If the comparison fails, the fixed video stays, the message says so, exit 1. `demo` follows the same rules.
+- **Comparison:** always made unless `--no-compare` or nothing was fixed. Text fixed -> the up to 8 s with most covered samples, "After" offset by the trimmed seconds, outline follows the sampled boxes. Otherwise both phones play their own file from 0. The side text lists only verified fixes, with the numbers (covered frames, LUFS before and after).
 
 ### Task 1: media, zones, text
 Files: `pyproject.toml`, `media.py`, `zones.py`, `text.py`, `tests/conftest.py` (clip factory: PIL text PNG over ffmpeg lavfi), `tests/test_media.py`, `tests/test_text.py`.
@@ -85,19 +85,19 @@ Files: `pyproject.toml`, `media.py`, `zones.py`, `text.py`, `tests/conftest.py` 
 
 ### Task 2: solver and one-off text
 Files: `reframe.py`, `text.py`, `tests/test_reframe.py`.
-- [ ] Tests: `(.2,.76,.8,.80)` -> scale 1.0, y in [-0.08,-0.05]; `(.2,.10,.8,.14)` + `(.2,.76,.8,.80)` -> feasible, all rects clear every zone after pixel rounding, and scale + 0.01 is infeasible (optimality, checked by brute force in the test); `(.3,.035,.7,.965)` -> solved at 0.70 without margin; `(0,0,1,1)` -> None; `invert(apply(r)) == r`; text line that changes words is kept; one-off text present in its neighbour is kept; one-off text that moved is dropped; the real one-off `WHO WON THIS DEAL?` case is kept.
+- [ ] Tests: `(.2,.76,.8,.80)` -> scale 1.0, y in [-0.08,-0.05]; `(.2,.10,.8,.14)` + `(.2,.76,.8,.80)` -> feasible, all rects clear every zone after pixel rounding, and scale + 0.01 is infeasible (optimality, checked by brute force in the test); `(.3,.035,.7,.965)` -> solved at 0.70 without margin; `(0,0,1,1)` -> None; title from 0.10 and caption to 0.799 gives 0.92 at 360x640 and 0.91 at 540x960; `invert(apply(r)) == r`; text line that changes words is kept; one-off text present in its neighbour is kept; the same when only the earlier neighbour has it; one-off text that moved is dropped; the real one-off `WHO WON THIS DEAL?` case is kept.
 - [ ] Implement. Scales 1.00 down to 0.70 step 0.01; x in 0..1-s; y in -0.08..1-s+0.08; first feasible scale, then smallest offset.
 - [ ] Commit.
 
 ### Task 3: loudness and black opening
 Files: `audio.py`, `opening.py`, tests for each.
-- [ ] Tests, loudness: quiet tone low, loud tone high, peak-only case, silent, 0.2 s tone unmeasurable, no audio. Opening: 0.8 s black found; `GO` 40 px and `This canal took` 46 px on black -> not black; all black -> reported, not fixable; 1.9 s fixable and 2.2 s not; tone at volume 0.02 over the black -> hold, true silence -> trim, audio stream that starts late -> trim only the silent part rule applies.
+- [ ] Tests, loudness: quiet tone low, loud tone high, peak-only case, silent, 0.2 s tone unmeasurable with peak fine and with peak too high, no audio. Opening: 0.8 s black found; `GO` 40 px white, `This canal took` 46 px at grey 65 and 255 on black -> not black; all black -> reported, not fixable; 1.9 s fixable and 2.2 s not; tone at volume 0.001 over the black, louder later -> hold, true silence -> trim, audio stream that starts after the black -> trim.
 - [ ] Implement by the rules above.
 - [ ] Commit.
 
 ### Task 4: fix pipeline
 Files: `fix.py`, `tests/test_fix.py`.
-- [ ] Tests on synthesised clips: covered caption -> output has 0 covered boxes, same size, decoded PTS equal within 1 ms; loudness only -> video packets byte-identical, output -14 ±1 LUFS; silent black -> audio and picture both shifted by the same amount (flash + beep fixture, offset within 1 frame); black with sound -> same duration, first frame not black; clean clip -> `output is None`, no file; landscape -> note, loudness still fixed; HDR -> video copied; rotated phone clip -> upright output; VFR clip -> decoded PTS equal within 1 ms, flash and beep still together; failure mid-encode leaves no file; `plan_paths`: existing, equal, alias by case or symlink, `-o` equal to the default comparison path, all refused; retry success, retry failure, and text lost by OCR (patched reader) give fixed / remains / could not confirm.
+- [ ] Tests on synthesised clips: covered caption -> output has 0 covered boxes, same size, decoded PTS equal within 1 ms; loudness only -> video packets byte-identical, output -14 ±1 LUFS; silent black -> audio and picture both shifted by the same amount (flash + beep fixture, offset within 1 frame); black with sound -> same duration, first frame not black; clean clip -> `output is None`, no file; landscape -> note, loudness still fixed; HDR -> video copied; rotated phone clip -> upright output; VFR clip -> decoded PTS equal within 1 ms, flash and beep still together; failure mid-encode leaves no file; `plan_paths`: existing, equal, alias by case or symlink, `-o` equal to the default comparison path, all refused; a target that appears during the render is not overwritten; retry success, retry failure, and one covered line lost out of three boxes (patched reader) give fixed / remains / could not confirm.
 - [ ] Implement. One encode: opening -> reframe -> libx264 crf 18 yuv420p; aac 192k 48 kHz only if audio changes or is trimmed, else copy; video copied when only audio changes.
 - [ ] Commit.
 
@@ -110,6 +110,6 @@ Files: `compare.py`, `cli.py`, `assets/` (OFL font, sample.mp4), `tests/test_cli
 ### Task 6: ship
 Files: `README.md` (gif first, one command second), `skills/videolint/SKILL.md`, `LICENSE`, `THIRD_PARTY.md`, `.github/workflows/ci.yml` (3 OS, Python 3.12 and 3.14).
 - [ ] Acceptance on six real videos from different channels, PASS only if: 0 covered boxes on independent frames, text count kept, same size, PTS equal (or shifted by the trim), A/V offset unchanged, and stills look right to the eye. One 60 s 1080x1920 clip: default `fix` including the comparison under 60 s.
-- [ ] Build the wheel, resolve its one absolute path, then from an empty folder run `uvx --from <abs wheel> videolint demo` and `videolint fix`, the second with `--offline`.
+- [ ] Build the wheel, resolve its one absolute path, then from an empty folder run `uvx --from <abs wheel> videolint demo`, then `uvx --offline --from <abs wheel> videolint fix <clip>`.
 - [ ] Fresh-context tester, then review-impl.
 - [ ] Push to GitHub, CI green, then run the public command `uvx --from git+https://github.com/Duy1312/videolint videolint demo`. README shows that command. The short form `uvx videolint` goes in only after a PyPI release, which needs Duy's PyPI token.
