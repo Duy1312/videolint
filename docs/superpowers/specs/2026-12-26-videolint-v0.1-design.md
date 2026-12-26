@@ -27,12 +27,12 @@ Everything is re-checked on the output file, at different frames from the ones u
 - HDR (PQ/HLG) or alpha: picture fixes skipped with a note, loudness still fixed with the video stream copied.
 - No audio / silent audio: loudness skipped with a note.
 - No transform with scale >= 0.70 clears the UI: say so, leave the picture alone, exit 1.
-- Unreadable input, output exists without `--force`, output = input: one-line error, exit 2. Output is written to a temp file beside the target, then renamed, so a failed run leaves nothing half-written.
+- Unreadable input, output exists without `--force`, any two of input / output / comparison being the same file: one-line error, exit 2. Output is written to a temp file beside the target, then renamed, so a failed run leaves nothing half-written.
 - Runs offline, needs no system ffmpeg, no API key.
 
 ## Quality bar
 - 60 s 1080x1920 clip: `fix` under 60 s on a 16-thread laptop.
-- 0 covered text boxes on independent frames for the real test videos; size, fps, frame count and audio sync unchanged (except a silent trim).
+- 0 covered text boxes on independent frames for the real test videos; size, frame timestamps and audio sync unchanged (except a silent trim).
 - Reference: ffmpeg-skill (one command, checks its own file, one picture that shows the result).
 
 ## Non-goals

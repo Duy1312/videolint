@@ -5,3 +5,4 @@ dist/
 .pytest_cache/
 *.fixed.mp4
 *.before-after.mp4
+.cross-review/
