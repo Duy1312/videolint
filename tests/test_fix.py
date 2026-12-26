@@ -1,0 +1,250 @@
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+from conftest import GOOD_SOUND, Words, packets, pictures, sound, stamps
+
+from videolint import audio, fix
+from videolint.media import VideolintError, ffmpeg, probe
+from videolint.text import Reading, TextBox
+from videolint.zones import PLATFORMS
+
+ALL = list(PLATFORMS)
+LOW = Words("Then the ships", 0.8)
+BLACK = "drawbox=c=black:t=fill:enable='lt(t,0.799)'"
+
+
+def repair(path, **kwargs):
+    return fix.fix(path, path.with_name("out.mp4"), None, ALL, **kwargs)
+
+
+def status(result):
+    return {f.kind: f.status for f in result.findings}
+
+
+def leftovers(folder: Path):
+    return list(folder.glob(".videolint-*"))
+
+
+def test_covered_caption(clip, tmp_path):
+    source = clip(LOW, audio=GOOD_SOUND)
+    result = repair(source)
+    out = tmp_path / "out.mp4"
+    assert status(result) == {"text": "fixed"} and result.ok
+    assert result.verification == {"frames_read": 24, "frames": "not used for the fix"}
+    assert fix.check(out, ALL).findings == []
+    assert (probe(out).width, probe(out).height) == (360, 640)
+    assert stamps(out) == pytest.approx(stamps(source), abs=0.001)
+    assert leftovers(tmp_path) == []
+
+
+def test_loudness_only_copies_the_picture(clip, tmp_path):
+    source = clip(audio="sine=r=48000,volume=-14dB")
+    assert status(repair(source)) == {"loudness": "fixed"}
+    assert packets(tmp_path / "out.mp4") == packets(source)
+    assert audio.measure(tmp_path / "out.mp4").lufs == pytest.approx(-14, abs=1)
+
+
+def flash_and_beep(path):
+    """Times of the first white frame and of the first loud sample."""
+    flash = next(t for t, frame in pictures(path) if frame.mean() > 200)
+    return flash, float(np.argmax(np.abs(sound(path)) > 0.2)) / 48000
+
+
+FLASH = "drawbox=c=white:t=fill:enable='between(t,1.999,2.099)'"
+BEEP = "aevalsrc='0.6*sin(2*PI*1000*t)*gte(t,2)':s=48000"
+
+
+def test_silent_black_is_cut_from_picture_and_sound(clip, tmp_path):
+    source = clip(filters=f"{BLACK},{FLASH}", audio=BEEP)
+    before = flash_and_beep(source)
+    result = repair(source)
+    assert status(result)["opening"] == "fixed"
+    after = flash_and_beep(tmp_path / "out.mp4")
+    assert after[0] == pytest.approx(before[0] - 0.8, abs=0.002)
+    assert after[1] - after[0] == pytest.approx(before[1] - before[0], abs=0.034)
+    assert stamps(tmp_path / "out.mp4")[0] == 0
+
+
+def test_black_with_sound_keeps_the_timeline(clip, tmp_path):
+    source = clip(filters=BLACK, audio=GOOD_SOUND)
+    assert status(repair(source)) == {"opening": "fixed"}
+    out = tmp_path / "out.mp4"
+    assert stamps(out) == pytest.approx(stamps(source), abs=0.001)
+    frames = pictures(out)
+    assert frames[0][1].max() > 100
+    assert np.abs(frames[0][1].astype(int) - frames[30][1]).mean() < 3
+    assert len(sound(out)) == len(sound(source))
+
+
+def test_everything_at_once(clip, tmp_path):
+    source = clip(
+        Words("Then the ships", 0.8, 0.8), filters=BLACK, audio="sine=r=48000,volume=-14dB", seconds=4
+    )
+    result = repair(source)
+    assert status(result) == {"text": "fixed", "opening": "fixed", "loudness": "fixed"}
+    assert fix.check(tmp_path / "out.mp4", ALL).findings == []
+
+
+def test_clean_clip_writes_nothing(clip, tmp_path):
+    result = repair(clip(Words("Then the ships", 0.4), audio=GOOD_SOUND))
+    assert result.findings == [] and result.output is None and result.ok
+    assert not (tmp_path / "out.mp4").exists()
+
+
+def test_no_sound(clip):
+    result = repair(clip(LOW))
+    assert status(result) == {"text": "fixed"}
+    assert "no sound" in result.notes
+
+
+def test_landscape_still_gets_its_sound_fixed(clip):
+    result = repair(clip(LOW, size=(640, 360), audio="sine=r=48000,volume=-14dB"))
+    assert status(result) == {"loudness": "fixed"}
+    assert "not 9:16" in result.notes[0]
+
+
+def test_hdr_picture_is_copied(clip, tmp_path):
+    tags = ["-x264-params", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"]
+    source = clip(LOW, audio="sine=r=48000,volume=-14dB", extra=tags)
+    result = repair(source)
+    assert status(result) == {"loudness": "fixed"} and "HDR" in result.notes[0]
+    assert packets(tmp_path / "out.mp4") == packets(source)
+
+
+def test_rotated_phone_clip(clip, tmp_path):
+    upright = clip(LOW, seconds=2)
+    source = tmp_path / "phone.mp4"
+    ffmpeg(["-i", upright, "-vf", "transpose=1", "-c:v", "libx264", tmp_path / "lying.mp4"])
+    ffmpeg(["-display_rotation", "90", "-i", tmp_path / "lying.mp4", "-c", "copy", source])
+    assert (probe(source).width, probe(source).height) == (360, 640)
+    assert status(repair(source)) == {"text": "fixed"}
+    assert pictures(tmp_path / "out.mp4")[0][1].shape == (640, 360, 3)
+
+
+def test_variable_frame_rate(clip, tmp_path):
+    uneven = "select='not(mod(n,3))+gt(mod(t,1),0.6)'"
+    source = clip(LOW, filters=f"{FLASH},{uneven}", audio=BEEP, extra=["-fps_mode", "vfr"])
+    gaps = np.diff(stamps(source))
+    assert gaps.max() > 2 * gaps.min()
+    before = flash_and_beep(source)
+    assert status(repair(source))["text"] == "fixed"
+    out = tmp_path / "out.mp4"
+    assert stamps(out) == pytest.approx(stamps(source), abs=0.001)
+    assert flash_and_beep(out) == pytest.approx(before, abs=0.034)
+
+
+@pytest.mark.parametrize("seconds, fps, count", [(0.2, 30, 6), (3, 2, 6)], ids=["very short", "slideshow"])
+def test_every_frame_is_checked_when_few_are_unread(clip, seconds, fps, count):
+    result = repair(clip(LOW, seconds=seconds, fps=fps))
+    assert status(result) == {"text": "fixed"}
+    assert result.verification == {"frames_read": count, "frames": "all"}
+
+
+def test_failed_encode_leaves_nothing(clip, tmp_path, monkeypatch):
+    source = clip(LOW)
+
+    def broken(args):
+        Path(args[-1]).write_bytes(b"half a file")
+        raise VideolintError("disk full")
+
+    monkeypatch.setattr(fix, "ffmpeg", broken)
+    with pytest.raises(VideolintError, match="disk full"):
+        repair(source)
+    assert not (tmp_path / "out.mp4").exists() and leftovers(tmp_path) == []
+
+
+# Paths
+
+
+def test_existing_output_needs_force(clip, tmp_path):
+    source = clip(LOW, seconds=1)
+    (tmp_path / "out.mp4").write_text("mine")
+    with pytest.raises(VideolintError, match="--force"):
+        repair(source)
+    assert (tmp_path / "out.mp4").read_text() == "mine"
+    assert repair(source, force=True).ok
+
+
+@pytest.mark.parametrize("name", ["a.mp4", "A.MP4", "sub/../a.mp4"])
+def test_input_is_never_overwritten(tmp_path, name):
+    (tmp_path / "a.mp4").write_text("mine")
+    (tmp_path / "sub").mkdir()
+    for out, other in ((tmp_path / name, None), (tmp_path / "b.mp4", tmp_path / name)):
+        with pytest.raises(VideolintError, match="overwrite the input"):
+            fix.plan_paths(tmp_path / "a.mp4", out, other, force=True)
+
+
+def test_link_to_the_input_is_refused(tmp_path):
+    (tmp_path / "a.mp4").write_text("mine")
+    os.link(tmp_path / "a.mp4", tmp_path / "b.mp4")
+    with pytest.raises(VideolintError, match="overwrite the input"):
+        fix.plan_paths(tmp_path / "a.mp4", tmp_path / "b.mp4", None, force=True)
+
+
+def test_output_and_comparison_must_differ(tmp_path):
+    with pytest.raises(VideolintError, match="before/after"):
+        fix.plan_paths(tmp_path / "a.mp4", tmp_path / "b.mp4", tmp_path / "B.mp4", force=True)
+
+
+def test_file_that_appears_meanwhile_is_kept(tmp_path):
+    made, target = tmp_path / "made.mp4", tmp_path / "target.mp4"
+    made.write_text("new")
+    target.write_text("somebody else's")
+    with pytest.raises(VideolintError, match="exists"):
+        fix.publish(made, target, force=False)
+    assert target.read_text() == "somebody else's"
+    fix.publish(made, target, force=True)
+    assert target.read_text() == "new"
+
+
+# Checking the result: what the reader sees in the output decides the verdict
+
+
+def patched(monkeypatch, *later):
+    """Real reading of the input, then these lists of boxes for each reading of an output."""
+    real, answers = fix.read_text, list(later)
+
+    def reader(path, info, times, *rest):
+        if len(rest) == 0:
+            return real(path, info, times)
+        extra = answers.pop(0)
+        good = real(path, info, times, *rest)
+        return Reading(good.boxes + extra, good.times, good.seen)
+
+    monkeypatch.setattr(fix, "read_text", reader)
+
+
+HIDDEN = TextBox(1.0, "stray", (0.3, 0.80, 0.6, 0.84))
+
+
+def test_second_try_succeeds(clip, monkeypatch):
+    patched(monkeypatch, [HIDDEN], [])
+    result = repair(clip(LOW))
+    assert status(result) == {"text": "fixed"}
+    assert result.findings[0].after["scale"] < 1  # the first try only had to shift
+
+
+def test_second_try_fails(clip, monkeypatch):
+    patched(monkeypatch, [HIDDEN], [HIDDEN])
+    result = repair(clip(LOW))
+    assert status(result) == {"text": "remains"} and not result.ok
+
+
+def test_line_that_cannot_be_read_again(clip, monkeypatch):
+    lines = [Words("Then the ships", 0.80), Words("came back again", 0.86)]
+    source = clip(*lines)
+    real = fix.read_frames
+    monkeypatch.setattr(
+        fix, "read_frames", lambda frames: [[b for b in g if "back" not in b.text] for g in real(frames)]
+    )
+    result = repair(source)
+    assert status(result) == {"text": "unconfirmed"} and not result.ok
+    assert result.findings[0].after["not_read_again"] == ["came back again"]
+
+
+def test_text_everywhere_is_reported_and_the_rest_still_fixed(clip):
+    words = [Words(f"line number {i}", y, size=0.03) for i, y in enumerate(np.linspace(0.02, 0.98, 16))]
+    result = repair(clip(*words, audio="sine=r=48000,volume=-14dB"))
+    assert status(result) == {"text": "remains", "loudness": "fixed"} and not result.ok
