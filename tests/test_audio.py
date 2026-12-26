@@ -3,6 +3,7 @@ import math
 import pytest
 
 from videolint import audio
+from videolint.media import ffmpeg
 
 TONE = "sine=f=1000:r=48000"  # -21 LUFS, peak -18
 
@@ -12,6 +13,12 @@ TONE = "sine=f=1000:r=48000"  # -21 LUFS, peak -18
 )
 def test_state(clip, volume, state):
     assert audio.measure(clip(audio=f"{TONE},volume={volume}")).state == state
+
+
+def corrected(path, level):
+    out = path.with_name("corrected.m4a")
+    ffmpeg(["-i", path, "-vn", "-af", audio.correction(path, level), *audio.AAC, out])
+    return audio.measure(out)
 
 
 def peaky(level, every=0.25, top=1.0):
@@ -39,7 +46,7 @@ def test_very_short_sound_that_clips(clip):
     level = audio.measure(path)
     assert math.isinf(level.lufs)
     assert level.state == "peak"
-    assert audio.measure(path, audio.correction(path, level)).peak == pytest.approx(-1.5, abs=0.3)
+    assert corrected(path, level).peak <= -1
 
 
 @pytest.mark.parametrize("source", [f"{TONE},volume=-12dB", f"{TONE},volume=15dB", peaky(0.01, top=0.1)])
@@ -47,7 +54,19 @@ def test_correction_reaches_the_target(clip, source):
     path = clip(audio=source, seconds=4)
     level = audio.measure(path)
     assert level.wrong
-    assert audio.measure(path, audio.correction(path, level)).state == "ok"
+    assert corrected(path, level).state == "ok"
+
+
+def test_peaks_that_grow_in_the_encoder(tmp_path):
+    """Drum hits come out of AAC above the ceiling that loudnorm gave them."""
+    drums = "0.5*exp(-30*mod(t,0.25))*sin(2*PI*80*t)+0.3*exp(-60*mod(t+0.12,0.25))*(random(0)*2-1)"
+    path = tmp_path / "drums.wav"
+    ffmpeg(["-f", "lavfi", "-t", 4, "-i", f"aevalsrc='{drums}':s=48000", path])
+    level = audio.measure(path)
+    plain = path.with_name("plain.m4a")
+    ffmpeg(["-i", path, "-vn", "-af", f"{level.filter()},aresample=48000", *audio.AAC, plain])
+    assert audio.measure(plain).peak > audio.HIGHEST_PEAK
+    assert corrected(path, level).state == "ok"
 
 
 def test_silent_until(clip):

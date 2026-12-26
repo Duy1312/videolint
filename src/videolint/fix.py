@@ -241,7 +241,7 @@ def render(
             if changes:
                 command += ["-af", ",".join(changes)]
             if changes or info.audio_codec not in COPYABLE_AUDIO:
-                command += ["-c:a", "aac", "-b:a", "192k"]
+                command += audio.AAC
             else:
                 command += ["-c:a", "copy"]
         ffmpeg([*command, "-movflags", "+faststart", out])

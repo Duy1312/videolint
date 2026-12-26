@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from .media import VideolintError, ffmpeg
 
 TARGET, PEAK = -14.0, -1.5
 QUIETEST, LOUDEST, HIGHEST_PEAK = -16.0, -12.0, -1.0
+AAC = ["-c:a", "aac", "-b:a", "256k"]  # at 192k ffmpeg overshoots peaks by up to 0.7 dB
 LOUDNORM = f"loudnorm=I={TARGET}:TP={PEAK}:LRA=11"
 
 
@@ -50,10 +52,8 @@ class Loudness:
         )
 
 
-def measure(path: Path, through: str = "") -> Loudness:
-    """Loudness of a file, or of what comes out when its sound goes `through` a filter."""
-    chain = f"{through + ',' if through else ''}{LOUDNORM}:print_format=json"
-    log = ffmpeg(["-i", path, "-map", "0:a:0", "-af", chain, "-f", "null", "-"])
+def measure(path: Path) -> Loudness:
+    log = ffmpeg(["-i", path, "-map", "0:a:0", "-af", f"{LOUDNORM}:print_format=json", "-f", "null", "-"])
     text = log.stderr.decode("utf-8", "replace")
     try:
         data = json.loads(text[text.rindex("{") : text.rindex("}") + 1])
@@ -64,23 +64,30 @@ def measure(path: Path, through: str = "") -> Loudness:
 
 
 def correction(path: Path, level: Loudness) -> str:
-    """The filter that brings `path` to the target.
+    """The filter that brings `path` to the target, tried out on the encoded sound.
 
-    Sound with tall peaks comes out of loudnorm too quiet, because the peaks hold it down. Then the
-    missing gain goes on top, with a limiter for the peaks, until it is loud enough.
+    Plain loudnorm is not always enough: tall peaks can hold the level down, and AAC can push peaks back
+    up. Then the missing gain and a limiter go on top, adjusted until the encoded result is right.
     """
-    base = f"{level.filter()},aresample=48000"
-    chain, gain = base, 0.0
-    for _ in range(4):
-        now = measure(path, chain)
-        if now.state != "low":
-            break
-        gain += TARGET - now.lufs
-        chain = (
-            f"{base},volume={gain:.2f}dB,aresample=192000,"
-            f"alimiter=limit={10 ** ((PEAK - 0.5) / 20):.4f}:level=0:attack=5:release=50:latency=1,aresample=48000"
-        )
-    return chain
+    base, extra = f"{level.filter()},aresample=48000", ""
+    gain, ceiling = 0.0, PEAK
+    with tempfile.TemporaryDirectory(prefix="videolint-") as folder:
+        even, trial = Path(folder) / "even.wav", Path(folder) / "trial.m4a"
+        ffmpeg(["-i", path, "-map", "0:a:0", "-af", base, "-c:a", "pcm_f32le", "-rf64", "auto", even])
+        for _ in range(5):
+            ffmpeg(["-i", even, "-af", extra.removeprefix(",") or "anull", *AAC, trial])
+            now = measure(trial)
+            if now.state == "low":
+                gain += TARGET - now.lufs
+            elif now.state == "peak":
+                ceiling -= now.peak - HIGHEST_PEAK + 0.3
+            else:
+                break
+            extra = (
+                f",volume={gain:.2f}dB,aresample=192000,"
+                f"alimiter=limit={10 ** (ceiling / 20):.4f}:level=0:attack=5:release=50:latency=1,aresample=48000"
+            )
+    return base + extra
 
 
 def silent_until(path: Path, seconds: float) -> bool:
