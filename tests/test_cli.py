@@ -31,6 +31,30 @@ def test_check(clip, capsys):
     assert cli.main(["check", str(clip(Words("fine", 0.4), audio=GOOD_SOUND, name="ok.mp4"))]) == 0
 
 
+def test_text_it_cannot_read_is_named(clip, capsys):
+    path = str(clip(Words("Then the ships", 0.8, flip=True)))
+    assert cli.main(["check", path]) == 1
+    assert "0.0s  (text it cannot read)" in capsys.readouterr().out
+    assert cli.main(["check", path, "--ignore", "(text it cannot read)"]) == 0  # as copied from the report
+    assert "ignored as asked: '(text it cannot read)'" in capsys.readouterr().out
+
+
+def test_what_may_be_a_short_word_gets_a_note(clip, capsys):
+    box = "drawbox=x=160:y=500:w=24:h=30:c=white:t=5"
+    assert cli.main(["check", str(clip(filters=box))]) == 0
+    assert "may be a very short word: look at 0.0 s, 0.5 s, 1.0 s, ..." in capsys.readouterr().out
+
+
+def test_ignore(clip, capsys):
+    path = str(clip(LOW, audio=GOOD_SOUND))
+    assert cli.main(["check", path, "--ignore", "then the SHIPS"]) == 0
+    assert "ignored as asked: 'Then the ships'" in capsys.readouterr().out
+    assert cli.main(["check", path, "--ignore", "ships", "--ignore", "x"]) == 1
+    out = capsys.readouterr().out
+    assert "nothing matched --ignore 'ships'" in out and "nothing matched --ignore 'x'" in out
+    assert cli.main(["check", path, "--ignore", "*"]) == 2
+
+
 def test_only_the_chosen_app_counts(clip):
     path = str(clip(Words("SIDE", 0.45, x=0.9), audio=GOOD_SOUND))  # Reels has no button this high
     assert cli.main(["check", path, "--for", "reels"]) == 0

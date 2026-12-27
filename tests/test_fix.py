@@ -40,6 +40,34 @@ def test_covered_caption(clip, tmp_path):
     assert leftovers(tmp_path) == []
 
 
+def test_hidden_text_it_cannot_read(clip, tmp_path):
+    result = repair(clip(Words("Then the ships", 0.8, flip=True)))
+    assert status(result) == {"text": "fixed"}
+    assert {b["text"] for b in result.findings[0].before["covered"]} == {""}
+    assert fix.check(tmp_path / "out.mp4", ALL).findings == []
+
+
+def test_ignored_label_stays_and_the_caption_is_moved(clip, tmp_path):
+    label, caption = Words("VINEGAR", 0.96, size=0.03), Words("Then the ships", 0.8)
+    source = clip(label, caption)
+    result = repair(source, ignore=["vinegar"])
+    text = result.findings[0]
+    assert text.status == "fixed" and text.after["scale"] > 0.95
+    assert {b["text"] for b in text.before["covered"]} == {"Then the ships"}
+    assert "ignored as asked: 'VINEGAR'" in result.notes
+    left = fix.check(tmp_path / "out.mp4", ALL)
+    assert {b.text for b in left.covered} == {"VINEGAR"}
+
+
+def test_short_shape_that_the_move_hides_gets_a_note(clip, tmp_path):
+    """In view before, under the interface after: the user must hear about it."""
+    box = "drawbox=x=160:y=440:w=24:h=30:c=white:t=5"
+    result = repair(clip(Words("Then the ships", 0.05), filters=box))
+    assert status(result) == {"text": "fixed"}
+    assert [n for n in result.notes if n.startswith("in the new file, app buttons hide something")]
+    assert not [n for n in result.notes if n.startswith("app buttons hide")]
+
+
 def test_loudness_only_copies_the_picture(clip, tmp_path):
     source = clip(audio="sine=r=48000,volume=-14dB")
     assert status(repair(source)) == {"loudness": "fixed"}

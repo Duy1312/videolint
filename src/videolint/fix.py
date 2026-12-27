@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from . import audio, opening, reframe
@@ -16,7 +16,16 @@ from .compare import make_comparison
 from .media import ROUNDING, Probe, UnfitContainer, VideolintError, ffmpeg, frames_at, probe
 from .opening import BlackOpening
 from .reframe import Transform
-from .text import MIN_HEIGHT, Reading, TextBox, read_closer, read_frames, read_text, sample_times
+from .text import (
+    MIN_HEIGHT,
+    Reading,
+    TextBox,
+    ignorer,
+    read_closer,
+    read_frames,
+    read_text,
+    sample_times,
+)
 from .zones import Rect, covered_fraction, is_covered, touches, zones_for
 
 CONTAINERS = (".mp4", ".mov", ".m4v")
@@ -50,6 +59,7 @@ class Analysis:
     loudness: Loudness | None
     findings: list[Finding]
     notes: list[str]
+    ignored: Callable[[TextBox], bool]
 
     @property
     def about_text(self) -> dict | None:
@@ -103,7 +113,9 @@ def quiet(_: str) -> None:
     pass
 
 
-def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) -> Analysis:
+def check(
+    path: Path, platforms: list[str], say: Callable[[str], None] = quiet, ignore: Sequence[str] = ()
+) -> Analysis:
     info = probe(path)
     zones = zones_for(platforms)
     found: list[Finding] = []
@@ -115,13 +127,16 @@ def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) 
         )
         notes.append(f"{kind} video: the picture is left alone, only sound is fixed")
 
-    reading, covered = None, []
+    reading, covered, ignored = None, [], ignorer(ignore)
     if picture and not info.vertical:
         notes.append(f"{info.width}x{info.height} is not 9:16: text against app buttons not checked")
     elif picture:
         say("reading the text on screen")
         reading = read_text(path, info, sample_times(info.end, info.start))
+        notes += _about_ignored(ignore, reading.boxes)
+        reading = replace(reading, boxes=[box for box in reading.boxes if not ignored(box)])
         covered = [box for box in reading.boxes if is_covered(box.rect, zones)]
+        notes += _about_unsure(reading, zones)
         if covered:
             frames = len({box.t for box in covered})
             found.append(
@@ -160,7 +175,26 @@ def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) 
             notes.append("too little sound to measure loudness")
         elif loudness.wrong:
             found.append(Finding("loudness", _loudness_problem(loudness), before=asdict(loudness)))
-    return Analysis(info, platforms, zones, reading, covered, black, loudness, found, notes)
+    return Analysis(info, platforms, zones, reading, covered, black, loudness, found, notes, ignored)
+
+
+def _about_ignored(ignore: Sequence[str], boxes: list[TextBox]) -> list[str]:
+    """What was left out, and which value matched nothing, so that a typing mistake shows."""
+    notes = []
+    if left_out := dict.fromkeys(b.label for b in boxes if ignorer(ignore)(b)):
+        notes.append(f"ignored as asked: {', '.join(map(repr, left_out))}")
+    for value in ignore:
+        if not any(map(ignorer([value]), boxes)):
+            notes.append(f"nothing matched --ignore {value!r}")
+    return notes
+
+
+def _about_unsure(reading: Reading, zones: list[Rect], where: str = "") -> list[str]:
+    times = sorted({box.t for box in reading.unsure if is_covered(box.rect, zones)})
+    if not times:
+        return []
+    when = ", ".join(f"{t:.1f} s" for t in times[:3]) + (", ..." if len(times) > 3 else "")
+    return [f"{where}app buttons hide something that may be a very short word: look at {when}"]
 
 
 def _loudness_problem(level: Loudness) -> str:
@@ -291,6 +325,7 @@ class TextCheck:
     lost: list[str]
     frames: int
     exhaustive: bool
+    notes: list[str]
 
     @property
     def status(self) -> str:
@@ -312,7 +347,7 @@ def check_text(
     usable = list(info.stamps) if exhaustive else fresh
     times = usable if exhaustive else spread(fresh, CHECK_FRAMES)
     reading = read_text(out, info, times, MIN_HEIGHT * move.scale, usable)
-    covered = [b for b in reading.boxes if is_covered(b.rect, a.zones)]
+    covered = [b for b in reading.boxes if is_covered(b.rect, a.zones) and not a.ignored(b)]
     seen.update(t + trim for t in reading.seen)
 
     wanted = sorted({max(0.0, b.t - trim) for b in hidden})
@@ -324,13 +359,16 @@ def check_text(
         t, place = max(0.0, box.t - trim), move.apply(box.rect)
         for read in (lambda: found[t], lambda: read_closer(t, frames[t][1], place)):
             there = [other for other in read() if touches(other.rect, place)]
-            covered.extend(o for o in there if is_covered(o.rect, a.zones) and o not in covered)
+            still = [o for o in there if is_covered(o.rect, a.zones) and not a.ignored(o)]
+            covered.extend(o for o in still if o not in covered)
             if covered_fraction(place, [o.rect for o in there]) >= FOUND_AGAIN:
                 return True
         return False
 
-    lost = list(dict.fromkeys(box.text for box in hidden if not again(box)))
-    return TextCheck(covered, lost, len(reading.times), exhaustive)
+    lost = list(dict.fromkeys(box.label for box in hidden if not again(box)))
+    return TextCheck(
+        covered, lost, len(reading.times), exhaustive, _about_unsure(reading, a.zones, "in the new file, ")
+    )
 
 
 def fix(
@@ -340,9 +378,10 @@ def fix(
     platforms: list[str],
     force: bool = False,
     say: Callable[[str], None] = quiet,
+    ignore: Sequence[str] = (),
 ) -> Result:
     plan_paths(source, out, comparison, force)
-    a = check(source, platforms, say)
+    a = check(source, platforms, say, ignore)
     result = Result(str(source), None, None, platforms, a.findings, a.notes, a.about_text)
     if not a.findings:
         return result
@@ -392,6 +431,8 @@ def fix(
                     made = probe(temporary)
                     seen_text = check_text(temporary, made, a, hidden, move, trim, seen)
             _judge_text(text, seen_text, move)
+            before = _about_unsure(a.reading, a.zones)
+            result.notes = [note for note in result.notes if note not in before] + seen_text.notes
             result.verification = {
                 "frames_read": seen_text.frames,
                 "frames": "all" if seen_text.exhaustive else "not used for the fix",

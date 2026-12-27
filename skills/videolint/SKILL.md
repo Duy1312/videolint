@@ -20,6 +20,8 @@ there and render again. The picture keeps its full size that way.
 
 - Each hidden line is in `findings[].before.covered` with its time `t`, its `text`, and `rect` = left, top, right, bottom
   as fractions of the frame.
+- An empty `text` means a line in a script that the model cannot read. Its place is still right.
+- `notes` may name moments where something could be a very short word. Look at those frames yourself.
 - Keep text between 9 % and 73 % of the height, and left of 84 % of the width.
 - Loudness target: -14 LUFS, true peak under -1 dBTP.
 
@@ -33,6 +35,9 @@ uvx videolint fix video.mp4 --json
   files; add `--force` only for files it made itself.
 - Add `--for tiktok` (or `reels`, `shorts`, comma-separated) if the user posts to only some of them. Fewer apps means the
   picture has to shrink less.
+- If a reported line belongs to the picture (a label on a jar, a shop sign) and not to the captions, look at the frame to
+  be sure, then run it again with `--ignore "THE LINE"`. For a shape that was taken for unreadable text the line is
+  `(text it cannot read)`; that leaves out all of them. Never use `--ignore` to make a caption pass.
 - Read `findings[].status`. `fixed` was checked in the new file. `remains` and `unconfirmed` were not fixed: say so, and
   say which text.
 - `findings[].after.scale` is the new picture size. Tell the user when it is under 0.85, since they will notice.
