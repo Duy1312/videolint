@@ -7,7 +7,7 @@ the before and after.
 ![Before: the title and the captions sit under the app interface. After: both are clear of it.](https://raw.githubusercontent.com/Duy1312/videolint/main/docs/demo.gif)
 
 ```sh
-uvx --from git+https://github.com/Duy1312/videolint videolint fix video.mp4
+uvx videolint fix video.mp4
 ```
 
 That writes `video.fixed.mp4` and `video.before-after.mp4` (the clip above). Your file is not touched.

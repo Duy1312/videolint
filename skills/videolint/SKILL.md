@@ -8,7 +8,7 @@ description: Check and repair a rendered vertical video before it is posted to T
 Run it on the final mp4, after every render that will be posted. It needs `uv`; the first run downloads about 450 MB.
 
 ```sh
-uvx --from git+https://github.com/Duy1312/videolint videolint check video.mp4 --json
+uvx videolint check video.mp4 --json
 ```
 
 Exit code: 0 nothing to fix, 1 problems found, 2 could not run (the reason is in `error`). Progress goes to stderr.
@@ -26,7 +26,7 @@ there and render again. The picture keeps its full size that way.
 ## Only the mp4
 
 ```sh
-uvx --from git+https://github.com/Duy1312/videolint videolint fix video.mp4 --json
+uvx videolint fix video.mp4 --json
 ```
 
 - It writes `video.fixed.mp4` and `video.before-after.mp4` and never changes the input. It refuses to replace existing
