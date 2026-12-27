@@ -6,6 +6,7 @@ import math
 import os
 import tempfile
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -221,7 +222,8 @@ def temporary_beside(target: Path) -> Path:
     os.close(handle)
     mask = os.umask(0)
     os.umask(mask)
-    os.chmod(name, 0o666 & ~mask)  # mkstemp makes files that only their owner can read
+    with suppress(OSError):  # some drives have no permissions to change
+        os.chmod(name, 0o666 & ~mask)  # mkstemp makes files that only their owner can read
     return Path(name)
 
 
@@ -271,9 +273,9 @@ def render(
         try:
             ffmpeg([*command, "-movflags", "+faststart", out])
         except UnfitContainer as error:
-            way = "convert it to H.264 first" if out.suffix.lower() == ".mov" else "try -o NAME.mov"
             raise VideolintError(
-                f"{out.suffix} cannot hold the picture of {source} as it is; {way}"
+                f"{out.suffix} cannot hold the picture of {source} as it is; "
+                "try .mp4 or .mov with -o, or convert the video to H.264 first"
             ) from error
 
 

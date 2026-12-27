@@ -433,13 +433,32 @@ def test_neighbours_in_the_output_are_new_frames_too(clip, monkeypatch):
     assert not {round(t, 3) for t in before.seen} & {round(t, 3) for t in after.seen}
 
 
-def test_picture_that_does_not_fit_into_an_mp4(clip, tmp_path):
-    source = tmp_path / "prores.mov"
+@pytest.mark.parametrize(
+    "codec, fits, not_in",
+    [
+        ("prores_ks", "out.mov", ["out.mp4"]),
+        ("libvpx-vp9", "out.mp4", ["out.mov"]),
+        ("libvpx", None, ["out.mp4", "out.mov"]),
+    ],
+)
+def test_picture_that_does_not_fit_into_the_file_type(clip, tmp_path, codec, fits, not_in):
+    source = tmp_path / "odd.mkv"
     quiet = clip(audio="sine=r=48000,volume=-14dB", seconds=0.5, size=(640, 360))
-    ffmpeg(["-i", quiet, "-c:v", "prores_ks", "-c:a", "copy", source])
-    with pytest.raises(VideolintError, match="try -o NAME.mov"):
-        repair(source)
-    assert repair(source, out="out.mov").ok
+    ffmpeg(["-i", quiet, "-c:v", codec, "-c:a", "copy", source])
+    for name in not_in:
+        with pytest.raises(VideolintError, match="cannot hold the picture .* H.264"):
+            repair(source, out=name)
+    if fits:
+        assert repair(source, out=fits).ok
+
+
+def test_drive_without_permissions(clip, tmp_path, monkeypatch):
+    def refuse(*_, **__):
+        raise PermissionError(1, "Operation not permitted")
+
+    source = clip(audio="sine=r=48000,volume=-14dB", seconds=0.5, size=(640, 360))
+    monkeypatch.setattr(os, "chmod", refuse)
+    assert repair(source).ok and not leftovers(tmp_path)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows renames, and has no umask")
