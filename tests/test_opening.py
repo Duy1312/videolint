@@ -36,6 +36,16 @@ def test_text_on_black_is_an_opening_not_a_fault(clip, size, end, text, pixels, 
     assert find(clip(words, size=size, filters=black(0.8), seconds=1.2)) is None
 
 
+def test_dim_text_it_cannot_read_is_not_cut(clip):
+    dim = Words("Then the ships", 0.5, 0, 0.8, grey=48, flip=True)
+    assert find(clip(dim, filters=black(0.8), seconds=1.2)) is None
+
+
+def test_noise_on_black_is_still_a_fault(clip):
+    noisy = f"{black(0.8)},noise=alls=12:allf=t"
+    assert find(clip(filters=noisy, seconds=1.2)).fixable
+
+
 @pytest.mark.parametrize("size", [(540, 960), (1080, 1920)])
 def test_same_clip_without_the_text(clip, size):
     assert find(clip(size=size, filters=black(0.8), seconds=1.2)).fixable

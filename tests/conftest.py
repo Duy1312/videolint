@@ -31,6 +31,7 @@ class Words:
     grey: int = 255
     x: float = 0.5
     move: float = 0  # frame heights per second
+    flip: bool = False  # upside down: found as text, but the model cannot read it
 
 
 @pytest.fixture
@@ -57,6 +58,9 @@ def clip(tmp_path):
             ImageDraw.Draw(image).text(
                 (w * item.x, h * item.y), item.text, font=font, fill=(item.grey,) * 3, anchor="mm"
             )
+            if item.flip:
+                band = (0, round(h * (item.y - item.size)), w, round(h * (item.y + item.size)))
+                image.paste(image.crop(band).transpose(Image.Transpose.FLIP_TOP_BOTTOM), band)
             png = tmp_path / f"{name}.{i}.png"
             image.save(png)
             args += ["-i", png]

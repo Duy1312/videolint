@@ -1,8 +1,19 @@
+import numpy as np
 import pytest
 from conftest import Words
 
+from videolint import text
 from videolint.media import frames_at, probe
-from videolint.text import neighbours, read_closer, read_frame, read_text, sample_times
+from videolint.text import (
+    TextBox,
+    find_text,
+    ignorer,
+    neighbours,
+    read_closer,
+    read_frame,
+    read_text,
+    sample_times,
+)
 from videolint.zones import covered_fraction, is_covered, zones_for
 
 
@@ -36,6 +47,88 @@ def test_caption_is_found_where_it_is(clip):
     reading = read(clip(Words("Then the ships", 0.8)))
     assert {b.text for b in reading.boxes} == {"Then the ships"}
     assert all(b.middle == pytest.approx(0.8, abs=0.02) for b in reading.boxes)
+
+
+def test_text_it_cannot_read_is_still_text(clip):
+    reading = read(clip(Words("Then the ships", 0.8, flip=True)))
+    assert len(reading.boxes) == len(reading.times)
+    assert {b.text for b in reading.boxes} == {""}
+    assert all(b.middle == pytest.approx(0.8, abs=0.02) for b in reading.boxes)
+
+
+@pytest.mark.parametrize(
+    "width, others, read, expected",
+    [
+        (1.6, 0, "", "text"),
+        (1.6, 5, "", "text"),
+        (1.25, 0, "", "text"),
+        (1.25, 2, "", "text"),
+        (1.25, 3, "", "unsure"),
+        (1.1, 0, "", "unsure"),
+        (3.4, 0, "'", "text"),  # a whole line read as one mark
+    ],
+)
+def test_shape_of_what_cannot_be_read(monkeypatch, width, others, read, expected):
+    def box(x, w):
+        return np.array([(x, 100), (x + w, 100), (x + w, 140), (x, 140)], dtype=float)
+
+    class Found:
+        boxes = np.array([box(10, 40 * width), *(box(200 + 50 * i, 40) for i in range(others))])
+
+    class Read:
+        boxes, txts, scores = (Found.boxes[:1], (read,), (0.9,)) if read else (None, None, None)
+
+    monkeypatch.setattr(text, "_engine", lambda: lambda *a, use_rec, **k: Read if use_rec else Found)
+    first = find_text(0, np.zeros((960, 540, 3), np.uint8))[0]
+    assert (first.text, first.unsure) == ("", expected == "unsure")
+
+
+@pytest.mark.parametrize("beside, found", [("unsure", 1), ("text", 1), ("elsewhere", 0)])
+def test_short_word_seen_once(clip, monkeypatch, beside, found):
+    """A shape can be sure in one frame and unsure in the next. That is no reason to forget it."""
+    path = clip()
+    info = probe(path)
+    once = info.shown(sample_times(info.end, info.start)[2])
+    around = neighbours(once, info, list(info.stamps))
+    place, away = (0.4, 0.78, 0.5, 0.82), (0.4, 0.3, 0.5, 0.34)
+
+    def find(t, frame, *_):
+        if t == once:
+            return [TextBox(t, "", place)]
+        return (
+            [TextBox(t, "", away if beside == "elsewhere" else place, beside == "unsure")]
+            if t in around
+            else []
+        )
+
+    monkeypatch.setattr(text, "find_text", find)
+    assert len(read(path).boxes) == found
+
+
+@pytest.mark.parametrize(
+    "value, line, expected",
+    [
+        ("VINEGAR", "vinegar", True),
+        ("VINEGAR", "/Vinegar!", True),
+        ("VINEGAR", "vinegar and salt", False),
+        ("VINEGAR", "INEGAR", False),
+        ("*INEGAR", "VINEGAR", True),
+        ("*INEGAR", "INEGAR", True),
+        ("Okay. Goodbye, Bobble.", "Okay. Goodbye.", False),
+        ("C\u1ea6U", "CA\u0302\u0300U", True),  # the same word, composed and decomposed
+        ("CA\u0302\u0300U", "c\u1ea7u", True),
+        ("CAU", "C\u1ea6U", False),
+        ("00", "00", True),
+        ("00", "100", False),
+        ("a.c", "abc", False),
+        ("*", "", False),
+        ("*read*", "", False),
+        ("(text it cannot read)", "", True),
+        ("(text it cannot read)", "VINEGAR", False),
+    ],
+)
+def test_ignored_lines(value, line, expected):
+    assert ignorer([value])(TextBox(0, line, (0, 0, 1, 1))) is expected
 
 
 def test_line_that_changes_words_is_kept(clip):

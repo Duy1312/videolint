@@ -46,11 +46,16 @@ videolint check VIDEO    only report
 videolint demo [FOLDER]  try it on a sample clip
 
 --for tiktok,reels       only these apps (default: tiktok,reels,shorts)
+--ignore TEXT            leave out a line, such as a label in the picture (may be repeated)
 -o FILE                  where to write the fixed copy
 --no-compare             skip the before/after clip
 --force                  replace files that exist
 --json                   machine-readable result on stdout
 ```
+
+`--ignore` needs the whole line as it stands in the report. Case and punctuation do not matter, and `*` stands for
+anything, which helps with a label that is partly out of view: `--ignore "*INEGAR"`. `--ignore "(text it cannot read)"`
+leaves out every such line at once, so use it only when no caption is in a script the tool cannot read.
 
 Exit code: 0 clean or all fixed, 1 problems remain, 2 could not run. That makes `videolint check` usable in CI.
 
@@ -62,12 +67,20 @@ that is the second look at the finished file.
 - The whole picture moves, not the text alone. Text high up and low down at the same time means a smaller picture: 77 %
   of the original size in the clip above's full episode, never under 70 %.
 - One position is used for the whole video, so the worst moment decides it.
-- No app publishes the exact size of its interface. The zones are the approximate numbers from
-  [safezone](https://github.com/reelsmith/safezone), and apps change.
+- No app publishes the exact size of its interface in the normal feed. The zones are the approximate numbers from
+  [safezone](https://github.com/reelsmith/safezone), and apps change. Two points more or less in a zone can change the
+  picture size by up to 9 points, so
+  [screenshots from your phone](https://github.com/Duy1312/videolint/issues/new?template=wrong-zone.yml) are welcome.
+- The zones are not meant for ads. Google's
+  [overlay for vertical ads](https://services.google.com/fh/files/misc/youtubesafezoneoverlay_vertical_final.png)
+  keeps much more free: 15 % at the top and 35 % at the bottom.
+- It cannot tell a caption from a label in a drawing, and a button, a thick bar or a pair of cartoon eyes may pass for
+  text it cannot read. Use `--ignore` for those.
 - It looks at up to 60 moments of the video. In a one-minute video, a caption that shows for less than a second can be
   missed.
-- Tested on English and Vietnamese text. It finds where the text is even when it gets accents wrong. Other scripts are
-  untested.
+- Tested on real videos in English and Vietnamese. In Russian, Arabic, Hebrew, Hindi, Thai and Korean it finds the lines
+  without being able to read them, tested on made-up clips only. The report then says `(text it cannot read)`. A word of
+  one to three letters in those scripts may only get a note, and a few are missed.
 - Picture fixes need a 9:16 video with an even width and height, and are skipped for HDR. Sound is fixed in any video whose picture fits
   into an mp4 or mov as it is.
 - Only the first sound track is kept.

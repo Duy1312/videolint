@@ -10,6 +10,7 @@ from pathlib import Path
 from . import __version__
 from .fix import Analysis, Finding, Result, check, finite, fix, plan_paths, publish, temporary_beside
 from .media import VideolintError
+from .text import UNREAD
 from .zones import PLATFORMS
 
 LABELS = {"found": "problem", "fixed": "fixed", "remains": "not fixed", "unconfirmed": "not sure"}
@@ -21,6 +22,12 @@ def platforms(value: str) -> list[str]:
     if unknown or not names:
         raise argparse.ArgumentTypeError(f"choose from {', '.join(PLATFORMS)}")
     return names
+
+
+def ignorable(value: str) -> str:
+    if not any(c.isalnum() for c in value):
+        raise argparse.ArgumentTypeError("give the text of the line, with at least one letter or digit")
+    return value
 
 
 class Parser(argparse.ArgumentParser):
@@ -45,6 +52,15 @@ def parser() -> argparse.ArgumentParser:
         default=list(PLATFORMS),
         metavar="APPS",
         help="comma-separated: tiktok,reels,shorts (default: all)",
+    )
+    shared.add_argument(
+        "--ignore",
+        type=ignorable,
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="leave out lines that read exactly TEXT, such as a label in the picture; * stands for anything "
+        "(may be given more than once)",
     )
     shared.add_argument("--json", action="store_true", help="print the result as JSON")
     writes = argparse.ArgumentParser(add_help=False)
@@ -75,7 +91,7 @@ def describe(finding: Finding) -> str:
     if finding.kind == "text" and finding.status != "fixed":
         seen = {}
         for box in finding.before["covered"]:
-            seen.setdefault(box["text"], box["t"])
+            seen.setdefault(box["text"] or UNREAD, box["t"])
         lines += [f"{'':12}{t:6.1f}s  {text}" for text, t in list(seen.items())[:5]]
         if len(seen) > 5:
             lines.append(f"{'':12}        and {len(seen) - 5} more")
@@ -95,7 +111,7 @@ def run(args: argparse.Namespace) -> int:
 
     source = args.folder / "videolint-demo.mp4" if args.command == "demo" else args.input
     if args.command == "check":
-        a: Analysis = check(source, args.platforms, say)
+        a: Analysis = check(source, args.platforms, say, args.ignore)
         if args.json:
             body = {"ok": not a.findings, "input": str(source), "platforms": a.platforms}
             body |= {"findings": [vars(f) for f in a.findings], "notes": a.notes, "text_check": a.about_text}
@@ -118,7 +134,7 @@ def run(args: argparse.Namespace) -> int:
             publish(temporary, source, args.force)
         finally:
             temporary.unlink(missing_ok=True)
-    result: Result = fix(source, out, comparison, args.platforms, args.force, say)
+    result: Result = fix(source, out, comparison, args.platforms, args.force, say, args.ignore)
     if args.json:
         print_json(result.as_dict())
     else:
