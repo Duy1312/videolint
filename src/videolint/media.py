@@ -15,11 +15,16 @@ from av.stream import Disposition
 
 ANALYSIS_WIDTH = 540
 ROUNDING = 0.0004  # seconds; timestamps this close are the same. Frames can be 1 ms apart.
+UNFIT = "codec not currently supported in container"
 SHOWINFO = re.compile(r"^\[Parsed_showinfo_\d+ @ \w+\] n: *\d+ pts: *\S+ pts_time:(\S+)", re.MULTILINE)
 
 
 class VideolintError(Exception):
     """A problem the user can act on. Shown as one line."""
+
+
+class UnfitContainer(VideolintError):
+    """The file type cannot hold a stream that was to be copied."""
 
 
 @dataclass(frozen=True)
@@ -72,7 +77,9 @@ def ffmpeg(args: list, **kwargs) -> subprocess.CompletedProcess:
     command = [program, "-hide_banner", "-nostats", "-nostdin", "-y", *map(str, args)]
     done = subprocess.run(command, capture_output=True, check=False, **kwargs)
     if done.returncode:
-        lines = done.stderr.decode("utf-8", "replace").strip().splitlines()
+        lines = done.stderr.decode("utf-8", "replace").replace("Conversion failed!", "").strip().splitlines()
+        if any(UNFIT in line for line in lines):
+            raise UnfitContainer("this kind of file cannot hold that codec")
         raise VideolintError(f"ffmpeg failed: {lines[-1] if lines else done.returncode}")
     return done
 

@@ -12,7 +12,7 @@ from pathlib import Path
 from . import audio, opening, reframe
 from .audio import Loudness
 from .compare import make_comparison
-from .media import ROUNDING, Probe, VideolintError, ffmpeg, frames_at, probe
+from .media import ROUNDING, Probe, UnfitContainer, VideolintError, ffmpeg, frames_at, probe
 from .opening import BlackOpening
 from .reframe import Transform
 from .text import MIN_HEIGHT, Reading, TextBox, read_closer, read_frames, read_text, sample_times
@@ -204,8 +204,14 @@ def publish(temporary: Path, target: Path, force: bool) -> None:
         if os.name == "nt":
             os.rename(temporary, target)  # fails when the target exists
         else:
-            os.link(temporary, target)
-            os.unlink(temporary)
+            try:
+                os.link(temporary, target)
+                os.unlink(temporary)
+            except FileExistsError:
+                raise
+            except OSError:  # no hard links here, as on exFAT: claim the name first, then fill it
+                os.close(os.open(target, os.O_CREAT | os.O_EXCL))
+                os.replace(temporary, target)
     except FileExistsError:
         raise VideolintError(f"{target} exists; add --force to replace it") from None
 
@@ -213,6 +219,9 @@ def publish(temporary: Path, target: Path, force: bool) -> None:
 def temporary_beside(target: Path) -> Path:
     handle, name = tempfile.mkstemp(prefix=".videolint-", suffix=target.suffix, dir=target.parent)
     os.close(handle)
+    mask = os.umask(0)
+    os.umask(mask)
+    os.chmod(name, 0o666 & ~mask)  # mkstemp makes files that only their owner can read
     return Path(name)
 
 
@@ -229,7 +238,9 @@ def render(
     trim = black.seconds if black and black.silent else 0.0
     with tempfile.TemporaryDirectory(prefix="videolint-") as folder:
         if trim:
-            graph.append(f"[{video}]trim=start={trim - ROUNDING:.6f},setpts=PTS-{trim:.6f}/TB[opened]")
+            graph.append(
+                f"[{video}]trim=start={trim - ROUNDING:.6f},setpts='round(PTS-{trim:.6f}/TB)'[opened]"
+            )
             video = "opened"
         elif black:
             # Lay the first visible frame over the black ones, so that no timestamp changes.
@@ -257,7 +268,13 @@ def render(
         if info.has_audio and sound is not None:
             command += ["-map", "0:a:0"]
             command += ["-af", sound, *audio.AAC] if sound else ["-c:a", "copy"]
-        ffmpeg([*command, "-movflags", "+faststart", out])
+        try:
+            ffmpeg([*command, "-movflags", "+faststart", out])
+        except UnfitContainer as error:
+            way = "convert it to H.264 first" if out.suffix.lower() == ".mov" else "try -o NAME.mov"
+            raise VideolintError(
+                f"{out.suffix} cannot hold the picture of {source} as it is; {way}"
+            ) from error
 
 
 def spread(items: list, count: int) -> list:

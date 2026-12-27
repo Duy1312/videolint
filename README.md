@@ -68,7 +68,8 @@ that is the second look at the finished file.
   missed.
 - Tested on English and Vietnamese text. It finds where the text is even when it gets accents wrong. Other scripts are
   untested.
-- Picture fixes need a 9:16 video with an even width and height, and are skipped for HDR. Sound is fixed in any video.
+- Picture fixes need a 9:16 video with an even width and height, and are skipped for HDR. Sound is fixed in any video whose picture fits
+  into an mp4 or mov as it is.
 - Only the first sound track is kept.
 
 ## Related

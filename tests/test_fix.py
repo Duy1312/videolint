@@ -16,8 +16,8 @@ LOW = Words("Then the ships", 0.8)
 BLACK = "drawbox=c=black:t=fill:enable='lt(t,0.799)'"
 
 
-def repair(path, **kwargs):
-    return fix.fix(path, path.with_name("out.mp4"), None, ALL, **kwargs)
+def repair(path, out="out.mp4", **kwargs):
+    return fix.fix(path, path.with_name(out), None, ALL, **kwargs)
 
 
 def status(result):
@@ -66,6 +66,17 @@ def test_silent_black_is_cut_from_picture_and_sound(clip, tmp_path):
     assert after[0] == pytest.approx(before[0] - 0.8, abs=0.002)
     assert after[1] - after[0] == pytest.approx(before[1] - before[0], abs=0.034)
     assert stamps(tmp_path / "out.mp4")[0] == 0
+
+
+def test_cut_with_a_coarse_clock(clip, tmp_path):
+    """One tick is a whole frame here, as in every AVI, so rounding must not lose one."""
+    black = "drawbox=c=black:t=fill:enable='lt(n,23)'"
+    source = clip(filters=f"{black},{FLASH}", audio=BEEP, extra=["-video_track_timescale", 30])
+    before = flash_and_beep(source)
+    assert status(repair(source))["opening"] == "fixed"
+    after = flash_and_beep(tmp_path / "out.mp4")
+    assert after[1] - after[0] == pytest.approx(before[1] - before[0], abs=0.001)
+    assert stamps(tmp_path / "out.mp4") == pytest.approx([i / 30 for i in range(67)], abs=0.001)
 
 
 def test_sound_that_is_over_before_the_cut(clip, tmp_path):
@@ -420,3 +431,34 @@ def test_neighbours_in_the_output_are_new_frames_too(clip, monkeypatch):
     before, after = readings
     assert len(after.seen) > len(after.times)
     assert not {round(t, 3) for t in before.seen} & {round(t, 3) for t in after.seen}
+
+
+def test_picture_that_does_not_fit_into_an_mp4(clip, tmp_path):
+    source = tmp_path / "prores.mov"
+    quiet = clip(audio="sine=r=48000,volume=-14dB", seconds=0.5, size=(640, 360))
+    ffmpeg(["-i", quiet, "-c:v", "prores_ks", "-c:a", "copy", source])
+    with pytest.raises(VideolintError, match="try -o NAME.mov"):
+        repair(source)
+    assert repair(source, out="out.mov").ok
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows renames, and has no umask")
+@pytest.mark.parametrize("links", [True, False])
+def test_publish_on_posix(tmp_path, monkeypatch, links):
+    def refuse(*_):
+        raise PermissionError(1, "Operation not permitted")
+
+    if not links:
+        monkeypatch.setattr(os, "link", refuse)
+    target = tmp_path / "out.mp4"
+    made = fix.temporary_beside(target)
+    made.write_text("new")
+    fix.publish(made, target, force=False)
+    assert target.read_text() == "new" and not made.exists()
+    mask = os.umask(0)
+    os.umask(mask)
+    assert target.stat().st_mode & 0o777 == 0o666 & ~mask
+    made = fix.temporary_beside(target)
+    with pytest.raises(VideolintError, match="exists"):
+        fix.publish(made, target, force=False)
+    assert target.read_text() == "new"
