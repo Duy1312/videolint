@@ -8,7 +8,7 @@ from importlib.resources import as_file, files
 from pathlib import Path
 
 from . import __version__
-from .fix import Analysis, Finding, Result, check, finite, fix
+from .fix import Analysis, Finding, Result, check, finite, fix, plan_paths, publish, temporary_beside
 from .media import VideolintError
 from .zones import PLATFORMS
 
@@ -23,8 +23,13 @@ def platforms(value: str) -> list[str]:
     return names
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        raise VideolintError(f"{message} (see `{self.prog} --help`)")
+
+
 def parser() -> argparse.ArgumentParser:
-    main = argparse.ArgumentParser(
+    main = Parser(
         prog="videolint",
         description="Finds what TikTok, Reels and Shorts will spoil in a vertical video, and fixes the mp4.",
         epilog="Exit code: 0 clean or all fixed, 1 problems remain, 2 could not run.",
@@ -58,9 +63,9 @@ def parser() -> argparse.ArgumentParser:
     return main
 
 
-def comparison_for(out: Path) -> Path:
-    name = out.stem.removesuffix(".fixed")
-    return out.with_name(f"{name}.before-after.mp4")
+def print_json(body: dict) -> None:
+    """ASCII only, so that file names survive any console encoding."""
+    print(json.dumps(finite(body), indent=2))
 
 
 def describe(finding: Finding) -> str:
@@ -88,35 +93,34 @@ def run(args: argparse.Namespace) -> int:
     def say(message: str) -> None:
         print(f"{message}...", file=sys.stderr, flush=True)
 
-    if args.command == "demo":
-        source = args.folder / "videolint-demo.mp4"
-        if not args.folder.is_dir():
-            raise VideolintError(f"no such folder: {args.folder}")
-        if source.exists() and not args.force:
-            raise VideolintError(f"{source} exists; add --force to replace it")
-        with as_file(files("videolint") / "assets" / "sample.mp4") as sample:
-            shutil.copyfile(sample, source)
-    else:
-        source = args.input
-        if not source.is_file():
-            raise VideolintError(f"no such file: {source}")
-
+    source = args.folder / "videolint-demo.mp4" if args.command == "demo" else args.input
     if args.command == "check":
         a: Analysis = check(source, args.platforms, say)
         if args.json:
             body = {"ok": not a.findings, "input": str(source), "platforms": a.platforms}
-            body |= {"findings": [vars(f) for f in a.findings], "notes": a.notes}
-            print(json.dumps(finite(body), ensure_ascii=False, indent=2))
+            body |= {"findings": [vars(f) for f in a.findings], "notes": a.notes, "text_check": a.about_text}
+            print_json(body)
         else:
             report(a.findings, a.notes)
             print("run `videolint fix` to repair it" if a.findings else "nothing to fix")
         return 1 if a.findings else 0
 
     out = getattr(args, "output", None) or source.with_name(f"{source.stem}.fixed.mp4")
-    comparison = None if args.no_compare else comparison_for(out)
+    comparison = None if args.no_compare else out.with_name(f"{source.stem}.before-after.mp4")
+    if args.command == "demo":
+        plan_paths(source, out, comparison, args.force)
+        if source.exists() and not args.force:
+            raise VideolintError(f"{source} exists; add --force to replace it")
+        temporary = temporary_beside(source)
+        try:
+            with as_file(files("videolint") / "assets" / "sample.mp4") as sample:
+                shutil.copyfile(sample, temporary)
+            publish(temporary, source, args.force)
+        finally:
+            temporary.unlink(missing_ok=True)
     result: Result = fix(source, out, comparison, args.platforms, args.force, say)
     if args.json:
-        print(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))
+        print_json(result.as_dict())
     else:
         report(result.findings, result.notes)
         if not result.findings:
@@ -124,21 +128,22 @@ def run(args: argparse.Namespace) -> int:
         for path in (result.output, result.comparison):
             if path:
                 print(f"wrote {path}")
+        if result.comparison_error:
+            print(f"no before/after clip: {result.comparison_error}")
     return 0 if result.ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(
-                errors="replace"
-            )  # a console that cannot show a character must not stop the run
-    args = parser().parse_args(argv)
+            # a console that cannot show a character must not stop the run
+            stream.reconfigure(errors="replace")
+    argv = sys.argv[1:] if argv is None else argv
     try:
-        return run(args)
+        return run(parser().parse_args(argv))
     except (VideolintError, OSError) as error:
-        if args.json:
-            print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        if "--json" in argv:
+            print_json({"ok": False, "error": str(error)})
         print(f"videolint: {error}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:

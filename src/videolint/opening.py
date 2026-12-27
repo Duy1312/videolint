@@ -19,8 +19,12 @@ LONGEST = 2.0  # seconds; longer is probably meant
 @dataclass(frozen=True)
 class BlackOpening:
     seconds: float
-    silent: bool
-    fixable: bool
+    silent: bool | None  # None when it was not looked at
+    whole: bool = False  # nothing else was seen
+
+    @property
+    def fixable(self) -> bool:
+        return not self.whole and self.seconds <= LONGEST
 
 
 def stretch(frame: np.ndarray) -> np.ndarray:
@@ -34,13 +38,17 @@ def detect(path: Path, info: Probe) -> BlackOpening | None:
     lit = next((i for i, (_, frame) in enumerate(frames) if frame.max() >= DARK), len(frames))
     dim = [i for i in range(lit) if np.ptp(frames[i][1]) > FLAT]
     written = [
-        i for i, boxes in zip(dim, read_frames([(frames[i][0], stretch(frames[i][1])) for i in dim])) if boxes
+        i
+        for i, boxes in zip(
+            dim, read_frames([(frames[i][0], stretch(frames[i][1])) for i in dim], shortest=1)
+        )
+        if boxes
     ]
     dark = written[0] if written else lit
     if dark == 0:
         return None
     if dark == len(frames):
-        return BlackOpening(min(info.duration, LONGEST + 0.5), False, False)
+        return BlackOpening(min(info.duration, LONGEST + 0.5), None, whole=True)
     seconds = frames[dark][0]
     silent = not info.has_audio or silent_until(path, seconds)
-    return BlackOpening(seconds, silent, seconds <= LONGEST)
+    return BlackOpening(seconds, silent)

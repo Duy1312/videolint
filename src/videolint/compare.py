@@ -144,7 +144,7 @@ def facts(findings: list) -> list[tuple[str, str, str]]:
                 (
                     "Text under app buttons",
                     f"{hidden} of {read} frames",
-                    f"0 of {f.after['frames_read']} frames",
+                    f"0 of {f.after['frames_read']} checked",
                 )
             )
         elif f.kind == "loudness":
@@ -184,6 +184,11 @@ def outlines(boxes: list[TextBox]) -> list[Rect]:
     ]
 
 
+def seek(seconds: float) -> list[str]:
+    """Nothing at 0: even `-ss 0` jumps to the first picture and drops any sound before it."""
+    return ["-ss", f"{seconds:.3f}"] if seconds > 0 else []
+
+
 def make_comparison(before: Path, after: Path, out: Path, analysis, trim: float) -> None:
     """`trim`: seconds that were cut from the start of `after`."""
     info, text = analysis.info, analysis.finding("text")
@@ -214,7 +219,11 @@ def make_comparison(before: Path, after: Path, out: Path, analysis, trim: float)
         both.paste(screen, (RIGHT, TOP))
         both.save(ui, compress_level=1)
         backdrop(facts(analysis.findings)).save(top, compress_level=1)
-        fit = f"scale={PHONE[0]}:{PHONE[1]}:flags=lanczos,setsar=1,fps=30,setpts=PTS-STARTPTS"
+        # start_time=0: a picture that starts after the sound must not be pulled forward
+        fit = (
+            f"scale={PHONE[0]}:{PHONE[1]}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={PHONE[0]}:{PHONE[1]}:-1:-1,setsar=1,fps=30:start_time=0"
+        )
         graph = [
             f"color=black:s={CANVAS[0]}x{CANVAS[1]}:r=30:d={length:.3f}[base]",
             f"[0:V:0]{fit}[before]",
@@ -227,8 +236,10 @@ def make_comparison(before: Path, after: Path, out: Path, analysis, trim: float)
         ]
         ffmpeg(
             [
-                *("-ss", f"{begin:.3f}", "-t", f"{length:.3f}", "-i", before),
-                *("-ss", f"{offset:.3f}", "-t", f"{length:.3f}", "-i", after),
+                *seek(begin),
+                *("-t", f"{length:.3f}", "-i", before),
+                *seek(offset),
+                *("-t", f"{length:.3f}", "-i", after),
                 *("-i", ui, "-i", top, "-filter_complex", ";".join(graph)),
                 *("-map", "[done]", "-map", "1:a:0?", "-t", f"{length:.3f}"),
                 *("-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-c:a", "aac", "-b:a", "192k"),

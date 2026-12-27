@@ -3,14 +3,15 @@ import os
 import subprocess
 import sys
 
+import av
 import numpy as np
 import pytest
-from conftest import GOOD_SOUND, Words, pictures
+from conftest import GOOD_SOUND, Words, pictures, sound
 
-from videolint import cli
+from videolint import cli, fix, text
 from videolint.compare import LEFT, RIGHT, TOP, best_window, facts
 from videolint.fix import Finding
-from videolint.media import probe
+from videolint.media import VideolintError, ffmpeg, probe
 
 LOW = Words("Then the ships", 0.8)
 
@@ -130,14 +131,80 @@ def test_best_window():
     assert best_window([], 5, 0.8, 4.2) == 0.8
 
 
-def test_failed_comparison_keeps_the_fixed_video(clip, tmp_path, monkeypatch, capsys):
-    from videolint import compare, fix
-
+@pytest.mark.parametrize("error", [VideolintError("no font"), OSError("disk full")])
+def test_failed_comparison_keeps_the_fixed_video(clip, tmp_path, monkeypatch, capsys, error):
     def broken(*_):
-        raise fix.VideolintError("no font")
+        raise error
 
     monkeypatch.setattr(fix, "make_comparison", broken)
-    assert compare.make_comparison is not broken
-    assert cli.main(["fix", str(clip(LOW, seconds=1))]) == 1
+    assert cli.main(["fix", str(clip(LOW, seconds=1)), "--json"]) == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["output"] == str(tmp_path / "clip.fixed.mp4") and data["comparison"] is None
+    assert data["comparison_error"] == str(error) and not data["ok"]
     assert (tmp_path / "clip.fixed.mp4").exists()
-    assert "comparison failed: no font" in capsys.readouterr().out
+    assert not list(tmp_path.glob(".videolint-*"))
+
+
+def test_comparison_of_a_landscape_video(clip, tmp_path):
+    assert cli.main(["fix", str(clip(size=(640, 360), audio="sine=r=48000,volume=-14dB", seconds=1))]) == 0
+    info = probe(tmp_path / "clip.before-after.mp4")
+    assert (info.width, info.height) == (1920, 1080)
+
+
+def test_comparison_keeps_sound_and_picture_together(clip, tmp_path):
+    """The picture starts half a second after the sound, as in some screen recordings."""
+    flash = "drawbox=c=white:t=fill:enable='between(t,0.999,1.099)'"
+    source, late = clip(LOW, filters=flash, seconds=2), tmp_path / "late.mp4"
+    beep = "aevalsrc='0.6*sin(2*PI*1000*t)*gte(t,1.5)':s=48000:d=2.5"
+    ffmpeg(["-itsoffset", 0.5, "-i", source, "-f", "lavfi", "-i", beep, "-c:v", "copy", "-c:a", "aac", late])
+    assert cli.main(["fix", str(late)]) == 0
+    out = tmp_path / "late.before-after.mp4"
+    white = next(
+        t for t, f in pictures(out) if f[TOP + 400 : TOP + 460, RIGHT + 200 : RIGHT + 300].mean() > 200
+    )
+    loud = float(np.argmax(np.abs(sound(out)) > 0.2)) / 48000
+    assert white == pytest.approx(loud, abs=0.05)
+    with av.open(str(out)) as c:
+        assert c.streams.audio[0].start_time == 0  # nothing is lost before the first picture
+
+
+def test_name_of_the_comparison_comes_from_the_input(clip, tmp_path, capsys):
+    path = clip(LOW, seconds=1)
+    assert cli.main(["fix", str(path), "-o", str(tmp_path / "clip.before-after.mp4")]) == 2
+    assert not (tmp_path / "clip.before-after.mp4").exists()
+    assert "before/after" in capsys.readouterr().err
+
+
+def test_demo_checks_everything_before_it_writes(tmp_path):
+    mine, linked = tmp_path / "videolint-demo.mp4", tmp_path / "videolint-demo.fixed.mp4"
+    mine.write_text("precious")
+    os.link(mine, linked)
+    assert cli.main(["demo", str(tmp_path), "--force"]) == 2
+    assert mine.read_text() == linked.read_text() == "precious"
+    mine.unlink()
+    assert cli.main(["demo", str(tmp_path)]) == 2
+    assert not mine.exists()
+
+
+def test_usage_error_is_json_too(clip, capsys):
+    assert cli.main(["check", "x.mp4", "--for", "tiktok,youtube", "--json"]) == 2
+    assert "choose from" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_json_keeps_the_file_name_in_any_console(clip):
+    path = clip(Words("fine", 0.4), audio=GOOD_SOUND, name="cầu tàu đêm.mp4", seconds=1)
+    data = json.loads(videolint("check", path, "--json", PYTHONIOENCODING="cp1252", PYTHONUTF8="0").stdout)
+    assert data["input"] == str(path) and data["ok"]
+    assert data["text_check"]["frames_read"] == 6 and "approximate" in data["text_check"]["zones"]
+
+
+def test_broken_text_recognition_is_not_a_clean_result(clip, monkeypatch, capsys):
+    def engine():
+        def run(*_, **__):
+            raise RuntimeError("onnx went away")
+
+        return run
+
+    monkeypatch.setattr(text, "_engine", engine)
+    assert cli.main(["check", str(clip(LOW, seconds=1)), "--json"]) == 2
+    assert "text recognition failed" in json.loads(capsys.readouterr().out)["error"]

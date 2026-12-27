@@ -26,8 +26,8 @@ disk). After that it runs offline: no account, no upload, no GPU.
 
 If nothing is wrong, it writes nothing.
 
-After the fix it reads the text in the new file again, on frames it had not looked at before, and measures the sound
-again. It says `fixed` only when that second look agrees. Otherwise you get `not fixed` or `not sure`, and exit code 1.
+After the fix it opens the new file and looks again: at frames it had not seen before, and at every place where text was
+hidden. It measures the sound again too. It says `fixed` only when that second look agrees. Otherwise you get `not fixed` or `not sure`, and exit code 1.
 
 ## Use it from Claude Code or Codex
 
@@ -54,7 +54,8 @@ videolint demo [FOLDER]  try it on a sample clip
 
 Exit code: 0 clean or all fixed, 1 problems remain, 2 could not run. That makes `videolint check` usable in CI.
 
-On a 16-thread laptop, a 60-second 1080x1920 clip takes 35 to 50 seconds, with the before/after clip.
+On a 16-thread laptop, a 60-second 1080x1920 clip takes just under a minute, with the before/after clip. About a third of
+that is the second look at the finished file.
 
 ## Limits
 
@@ -67,7 +68,8 @@ On a 16-thread laptop, a 60-second 1080x1920 clip takes 35 to 50 seconds, with t
   missed.
 - Tested on English and Vietnamese text. It finds where the text is even when it gets accents wrong. Other scripts are
   untested.
-- Picture fixes need a 9:16 video and are skipped for HDR. Sound is fixed in any video.
+- Picture fixes need a 9:16 video with an even width and height, and are skipped for HDR. Sound is fixed in any video.
+- Only the first sound track is kept.
 
 ## Related
 

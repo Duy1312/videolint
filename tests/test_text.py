@@ -1,9 +1,9 @@
 import pytest
 from conftest import Words
 
-from videolint.media import probe
-from videolint.text import read_text, sample_times
-from videolint.zones import covered_fraction, is_covered
+from videolint.media import frames_at, probe
+from videolint.text import read_closer, read_frame, read_text, sample_times
+from videolint.zones import covered_fraction, is_covered, zones_for
 
 
 def read(path):
@@ -18,6 +18,14 @@ def test_overlapping_zones_are_counted_once():
 
 def test_touching_edges_is_not_covered():
     assert covered_fraction((0.1, 0.1, 0.5, 0.2), [(0, 0.2, 1, 1), (0.5, 0, 1, 1)]) == 0
+
+
+@pytest.mark.parametrize(
+    "box, expected", [((678, 713), False), ((678, 714), False), ((669, 715), False), ((678, 715), True)]
+)
+def test_exactly_ten_percent_is_not_covered(box, expected):
+    top, bottom = box
+    assert is_covered((100 / 540, top / 960, 400 / 540, bottom / 960), zones_for(["shorts"])) is expected
 
 
 def test_text_outside_the_frame_counts_as_covered():
@@ -50,3 +58,11 @@ def test_samples():
     assert len(sample_times(0.2)) == 6
     assert len(sample_times(20)) == 40
     assert len(sample_times(600)) == 60
+
+
+@pytest.mark.parametrize("y", [0.03, 0.5, 0.97])
+def test_reading_closer_gives_places_in_the_whole_frame(clip, y):
+    path = clip(Words("Then the ships", y))
+    frame = frames_at(path, probe(path), [1])[1][1]
+    whole, close = read_frame(1, frame)[0], read_closer(1, frame, (0.2, y - 0.02, 0.8, y + 0.02))[0]
+    assert close.rect == pytest.approx(whole.rect, abs=0.01)

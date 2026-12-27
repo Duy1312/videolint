@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 
+import av
 import numpy as np
 import pytest
 from conftest import GOOD_SOUND, Words, packets, pictures, sound, stamps
@@ -199,6 +200,54 @@ def test_file_that_appears_meanwhile_is_kept(tmp_path):
     assert target.read_text() == "new"
 
 
+def test_cut_that_makes_the_sound_too_loud(clip, tmp_path):
+    """Fine as a whole, but over the limit once the quiet start is gone."""
+    quiet_start = "volume=10dB,volume=0:enable='lt(t,0.9)'"
+    source = clip(filters=BLACK, audio="sine=f=1000:r=44100", audio_filters=quiet_start, seconds=1.5)
+    assert audio.measure(source).state == "ok"
+    assert audio.measure(source, 0.8).state == "high"
+    assert status(repair(source)) == {"opening": "fixed"}
+    out = tmp_path / "out.mp4"
+    assert audio.measure(out).state == "ok"
+    with av.open(str(out)) as c:
+        assert c.streams.audio[0].codec_context.sample_rate == 48000
+
+
+def test_one_digit_on_black_is_not_cut(clip):
+    source = clip(Words("3", 0.5, 0, 0.3, size=0.1, grey=48), filters=BLACK)
+    assert "opening" not in status(repair(source))
+
+
+def test_all_black(clip):
+    dark = repair(clip(picture="color=black", seconds=0.6)).findings[0]
+    assert dark.status == "remains" and "nothing but black" in dark.problem
+    assert "longer" not in dark.result
+    assert dark.before["silent"] is None
+
+
+def test_odd_size_is_left_alone(clip, tmp_path):
+    source = tmp_path / "odd.mp4"
+    even = clip(LOW, size=(362, 642), audio="sine=r=48000,volume=-14dB", seconds=1)
+    ffmpeg(["-i", even, "-vf", "crop=361:641:0:0:exact=1,format=yuv444p", "-c:v", "libx264", source])
+    result = repair(source)
+    assert status(result) == {"loudness": "fixed"} and "361x641 (odd size)" in result.notes[0]
+    assert packets(tmp_path / "out.mp4") == packets(source)
+
+
+def test_half_a_file_is_refused(clip, tmp_path):
+    whole = clip(LOW, seconds=4, picture="testsrc2", extra=["-movflags", "+faststart"])
+    half = tmp_path / "half.mp4"
+    half.write_bytes(whole.read_bytes()[: whole.stat().st_size // 2])
+    with pytest.raises(VideolintError, match="incomplete"):
+        repair(half)
+
+
+def test_second_sound_track_is_mentioned(clip, tmp_path):
+    one, two = clip(audio=GOOD_SOUND, seconds=1), tmp_path / "two.mp4"
+    ffmpeg(["-i", one, "-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy", two])
+    assert "2 sound tracks" in repair(two).notes[0]
+
+
 # Checking the result: what the reader sees in the output decides the verdict
 
 
@@ -220,10 +269,22 @@ HIDDEN = TextBox(1.0, "stray", (0.3, 0.80, 0.6, 0.84))
 
 
 def test_second_try_succeeds(clip, monkeypatch):
-    patched(monkeypatch, [HIDDEN], [])
-    result = repair(clip(LOW))
+    """A line that was missed in the input shows up in the output; then it must be fixed and found again too."""
+    real, first = fix.read_text, []
+
+    def misses_a_line(path, info, times, *rest):
+        reading = real(path, info, times, *rest)
+        if not rest:
+            return Reading([b for b in reading.boxes if "Down" not in b.text], reading.times, reading.seen)
+        first.append(reading)
+        return reading
+
+    monkeypatch.setattr(fix, "read_text", misses_a_line)
+    source = clip(Words("Then the ships", 0.77), Words("Down here too", 0.85))
+    result = repair(source)
+    assert len(first) == 2
     assert status(result) == {"text": "fixed"}
-    assert result.findings[0].after["scale"] < 1  # the first try only had to shift
+    assert fix.check(source.with_name("out.mp4"), ALL).findings == []
 
 
 def test_second_try_fails(clip, monkeypatch):
@@ -232,13 +293,26 @@ def test_second_try_fails(clip, monkeypatch):
     assert status(result) == {"text": "remains"} and not result.ok
 
 
+def lose(monkeypatch, word, close=True):
+    """`word` cannot be read any more in the finished file; with close=False, only not in the whole frame."""
+    frames, closer = fix.read_frames, fix.read_closer
+    monkeypatch.setattr(
+        fix, "read_frames", lambda items: [[b for b in g if word not in b.text] for g in frames(items)]
+    )
+    if close:
+        monkeypatch.setattr(fix, "read_closer", lambda *a: [b for b in closer(*a) if word not in b.text])
+
+
+def test_small_line_missed_in_the_whole_frame_is_found_up_close(clip, monkeypatch):
+    source = clip(Words("Then the ships", 0.80), Words("came back again", 0.86))
+    lose(monkeypatch, "back", close=False)
+    assert status(repair(source)) == {"text": "fixed"}
+
+
 def test_line_that_cannot_be_read_again(clip, monkeypatch):
     lines = [Words("Then the ships", 0.80), Words("came back again", 0.86)]
     source = clip(*lines)
-    real = fix.read_frames
-    monkeypatch.setattr(
-        fix, "read_frames", lambda frames: [[b for b in g if "back" not in b.text] for g in real(frames)]
-    )
+    lose(monkeypatch, "back")
     result = repair(source)
     assert status(result) == {"text": "unconfirmed"} and not result.ok
     assert result.findings[0].after["not_read_again"] == ["came back again"]
@@ -248,3 +322,31 @@ def test_text_everywhere_is_reported_and_the_rest_still_fixed(clip):
     words = [Words(f"line number {i}", y, size=0.03) for i, y in enumerate(np.linspace(0.02, 0.98, 16))]
     result = repair(clip(*words, audio="sine=r=48000,volume=-14dB"))
     assert status(result) == {"text": "remains", "loudness": "fixed"} and not result.ok
+
+
+def test_every_hidden_caption_must_be_read_again(clip, monkeypatch):
+    """Six captions in the same place are six things to find, not one."""
+    names = ["first ship", "red canal", "old bridge", "deep water", "long rope", "last port"]
+    source = clip(*[Words(n, 0.8, i / 2, i / 2 + 0.5) for i, n in enumerate(names)])
+    lose(monkeypatch, "rope")
+    text = repair(source).findings[0]
+    assert text.status == "unconfirmed" and text.after["not_read_again"] == ["long rope"]
+
+
+def test_captions_groups_misreadings_but_not_neighbours():
+    a, b = (0.2, 0.760, 0.8, 0.776), (0.2, 0.783, 0.8, 0.799)
+    boxes = [TextBox(0, "Then the ships", a), TextBox(1, "Then the shlps", a), TextBox(0, "came back", b)]
+    assert [len(g) for g in fix.captions(boxes)] == [2, 1]
+
+
+def test_check_of_the_output_uses_new_frames_only(clip, monkeypatch):
+    """Uneven frame times: the frames read must be the frames picked."""
+    uneven = "select='not(mod(n,6))+gt(mod(t,1),0.7)'"
+    source = clip(LOW, filters=uneven, extra=["-fps_mode", "vfr"])
+    readings, real = [], fix.read_text
+    monkeypatch.setattr(fix, "read_text", lambda *a: readings.append(real(*a)) or readings[-1])
+    result = repair(source)
+    assert result.verification["frames"] == "not used for the fix"
+    before, after = readings
+    assert not {round(t, 3) for t in before.seen} & {round(t, 3) for t in after.times}
+    assert len(after.times) == result.verification["frames_read"] == 24

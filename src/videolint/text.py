@@ -6,14 +6,16 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import numpy as np
 
-from .media import Probe, frames_at
+from .media import Probe, VideolintError, frames_at
 from .zones import Rect
 
 MIN_SCORE = 0.6
+SHORTEST = 2  # characters
 MIN_HEIGHT = 0.012  # of the frame height; smaller text is unreadable on a phone anyway
 NEIGHBOUR = 0.2  # seconds
 WORKERS = max(1, min(6, (os.cpu_count() or 4) * 3 // 8))  # with 2 threads each: fastest measured
@@ -58,14 +60,17 @@ def _engine():
     return _local.engine
 
 
-def read_frame(t: float, frame: np.ndarray) -> list[TextBox]:
+def read_frame(t: float, frame: np.ndarray, shortest: int = SHORTEST) -> list[TextBox]:
     height, width = frame.shape[:2]
-    result = _engine()(np.ascontiguousarray(frame), use_cls=False)
+    try:
+        result = _engine()(np.ascontiguousarray(frame), use_cls=False)
+    except Exception as error:  # the engine wraps its failures in classes of its own
+        raise VideolintError(f"text recognition failed: {error}") from error
     if result.boxes is None or result.txts is None:
         return []
     boxes = []
     for points, text, score in zip(result.boxes, result.txts, result.scores):
-        if score < MIN_SCORE or len(text.strip()) < 2:
+        if score < MIN_SCORE or len(text.strip()) < shortest:
             continue
         (x0, y0), (x1, y1) = np.min(points, axis=0), np.max(points, axis=0)
         boxes.append(
@@ -78,9 +83,26 @@ def read_frame(t: float, frame: np.ndarray) -> list[TextBox]:
     return boxes
 
 
-def read_frames(frames: list[tuple[float, np.ndarray]]) -> list[list[TextBox]]:
-    with ThreadPoolExecutor(WORKERS) as pool:
-        return list(pool.map(lambda item: read_frame(*item), frames))
+def read_closer(t: float, frame: np.ndarray, place: Rect) -> list[TextBox]:
+    """Read only the strip around `place`. Small text missed in the whole frame is found this way."""
+    height = frame.shape[0]
+    middle = (place[1] + place[3]) / 2 * height
+    top, bottom = max(0, round(middle - 0.1 * height)), min(height, round(middle + 0.1 * height))
+    start, share = top / height, (bottom - top) / height
+    return [
+        TextBox(t, b.text, (b.rect[0], start + b.rect[1] * share, b.rect[2], start + b.rect[3] * share))
+        for b in read_frame(t, frame[top:bottom])
+    ]
+
+
+@cache
+def _pool() -> ThreadPoolExecutor:
+    """One pool for the whole run: each of its threads keeps the model it has loaded."""
+    return ThreadPoolExecutor(WORKERS)
+
+
+def read_frames(frames: list[tuple[float, np.ndarray]], shortest: int = SHORTEST) -> list[list[TextBox]]:
+    return list(_pool().map(lambda item: read_frame(*item, shortest), frames))
 
 
 def same_line(a: TextBox, b: TextBox, tolerance: float) -> bool:
@@ -97,15 +119,17 @@ def sample_times(duration: float) -> list[float]:
 
 def read_text(path: Path, info: Probe, times: list[float], min_height: float = MIN_HEIGHT) -> Reading:
     """Text laid over the video at the given times. Signs inside a moving shot are left out."""
-    around = {t: [max(0.0, t - NEIGHBOUR), min(max(info.duration - 0.05, 0.0), t + NEIGHBOUR)] for t in times}
+    last = max(info.duration - 0.05, 0.0)
+    around = {t: [max(0.0, t - NEIGHBOUR), min(last, t + NEIGHBOUR)] for t in times}
     frames = frames_at(path, info, times + [n for pair in around.values() for n in pair])
-    distinct = {frames[t][0]: t for t in times}  # several times can land on one frame
-    kept_times = sorted(distinct.values())
-    found = read_frames([(t, frames[t][1]) for t in kept_times])
+    asked = {frames[t][0]: t for t in times}  # by real timestamp; several times can land on one frame
+    around = {stamp: around[t] for stamp, t in asked.items()}
+    kept_times = sorted(asked)
+    found = read_frames([(stamp, frames[asked[stamp]][1]) for stamp in kept_times])
     boxes = [box for group in found for box in group if box.rect[3] - box.rect[1] >= min_height]
 
     once = [b for b in boxes if not any(o.t != b.t and same_line(b, o, 0.025) for o in boxes)]
-    look = sorted({n for b in once for n in around[b.t] if frames[n][0] != frames[b.t][0]})
+    look = sorted({n for b in once for n in around[b.t] if frames[n][0] != b.t})
     nearby = dict(zip(look, read_frames([(n, frames[n][1]) for n in look])))
 
     def stays(box: TextBox) -> bool:
@@ -116,5 +140,5 @@ def read_text(path: Path, info: Probe, times: list[float], min_height: float = M
     return Reading(
         [b for b in boxes if id(b) not in dropped],
         kept_times,
-        sorted({frames[t][0] for t in [*kept_times, *look]}),
+        sorted({*kept_times, *(frames[n][0] for n in look)}),
     )

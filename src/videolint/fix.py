@@ -7,22 +7,25 @@ import os
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 
 from . import audio, opening, reframe
 from .audio import Loudness
 from .compare import make_comparison
-from .media import Probe, VideolintError, ffmpeg, frame_stamps, frames_at, probe
+from .media import Probe, VideolintError, check_complete, ffmpeg, frame_stamps, frames_at, probe
 from .opening import BlackOpening
 from .reframe import Transform
-from .text import MIN_HEIGHT, Reading, TextBox, read_frames, read_text, same_line, sample_times
-from .zones import Rect, is_covered, zones_for
+from .text import MIN_HEIGHT, Reading, TextBox, read_closer, read_frames, read_text, same_line, sample_times
+from .zones import Rect, covered_fraction, is_covered, touches, zones_for
 
 CONTAINERS = (".mp4", ".mov", ".m4v")
-COPYABLE_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac", "opus", "flac"}
+COPYABLE_AUDIO = {"aac", "mp3", "ac3", "eac3", "alac"}
 CHECK_FRAMES = 24
+FOUND_AGAIN = 0.5  # share of the place where a line must be, that is covered by text read there
 FRESH_FRAMES = 3  # with fewer unread frames than this, read every frame instead
 SAME_TIME = 0.002
+SAME_WORDS = 0.6  # OCR reads one caption a little differently from frame to frame
 
 
 @dataclass
@@ -49,6 +52,19 @@ class Analysis:
     findings: list[Finding]
     notes: list[str]
 
+    @property
+    def about_text(self) -> dict | None:
+        """How closely the text was looked at. None when it was not."""
+        if not self.reading:
+            return None
+        times = self.reading.times
+        step = round(times[1] - times[0], 3) if len(times) > 1 else None
+        return {
+            "frames_read": len(times),
+            "seconds_between": step,
+            "zones": "approximate, no app publishes them",
+        }
+
     def finding(self, kind: str) -> Finding | None:
         return next((f for f in self.findings if f.kind == kind), None)
 
@@ -61,13 +77,13 @@ class Result:
     platforms: list[str]
     findings: list[Finding]
     notes: list[str]
+    text_check: dict | None
     verification: dict | None = None
+    comparison_error: str | None = None
 
     @property
     def ok(self) -> bool:
-        return all(f.status == "fixed" for f in self.findings) and not any(
-            "comparison failed" in n for n in self.notes
-        )
+        return all(f.status == "fixed" for f in self.findings) and not self.comparison_error
 
     def as_dict(self) -> dict:
         return finite({"ok": self.ok, **asdict(self)})
@@ -90,14 +106,16 @@ def quiet(_: str) -> None:
 
 def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) -> Analysis:
     info = probe(path)
+    check_complete(path)
     zones = zones_for(platforms)
     found: list[Finding] = []
     notes: list[str] = []
-    picture = not (info.hdr or info.alpha)
+    picture = not (info.hdr or info.alpha or info.odd)
     if not picture:
-        notes.append(
-            f"{'HDR' if info.hdr else 'transparent'} video: the picture is left alone, only sound is fixed"
+        kind = (
+            "HDR" if info.hdr else "transparent" if info.alpha else f"{info.width}x{info.height} (odd size)"
         )
+        notes.append(f"{kind} video: the picture is left alone, only sound is fixed")
 
     reading, covered = None, []
     if picture and not info.vertical:
@@ -115,9 +133,6 @@ def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) 
                     before={
                         "frames_covered": frames,
                         "frames_read": len(reading.times),
-                        "sample_step": reading.times[1] - reading.times[0]
-                        if len(reading.times) > 1
-                        else None,
                         "covered": [{"t": b.t, "text": b.text, "rect": list(b.rect)} for b in covered],
                     },
                 )
@@ -128,14 +143,17 @@ def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) 
         say("looking at the opening")
         black = opening.detect(path, info)
         if black:
-            found.append(
-                Finding("opening", f"starts with {black.seconds:.2f} s of black", before=asdict(black))
-            )
+            problem = f"starts with {black.seconds:.2f} s of black"
+            if black.whole:
+                problem = f"nothing but black in the first {black.seconds:.1f} s"
+            found.append(Finding("opening", problem, before=asdict(black)))
 
     loudness = None
     if not info.has_audio:
         notes.append("no sound")
     else:
+        if info.audio_tracks > 1:
+            notes.append(f"{info.audio_tracks} sound tracks: only the first is checked and kept")
         say("measuring loudness")
         loudness = audio.measure(path)
         if loudness.state == "silent":
@@ -202,8 +220,9 @@ def temporary_beside(target: Path) -> Path:
 
 
 def render(
-    source: Path, out: Path, a: Analysis, move: Transform | None, black: BlackOpening | None, sound: bool
+    source: Path, out: Path, a: Analysis, move: Transform | None, black: BlackOpening | None, sound: str
 ) -> None:
+    """`sound` is the audio filter; empty means that the sound is copied as it is."""
     info, inputs, graph, video = a.info, ["-i", source], [], "0:V:0"
     trim = black.seconds if black and black.silent else 0.0
     with tempfile.TemporaryDirectory(prefix="videolint-") as folder:
@@ -226,9 +245,6 @@ def render(
         elif black:
             graph.append(f"[{video}]scale={info.width}:{info.height},setsar=1[picture]")
 
-        changes = [f"atrim=start={trim:.6f}", f"asetpts=PTS-{trim:.6f}/TB"] if trim else []
-        if sound:
-            changes.append(sound)
         command = [*inputs]
         if graph:
             command += ["-filter_complex", ";".join(graph), "-map", "[picture]"]
@@ -238,12 +254,7 @@ def render(
             command += ["-map", "0:V:0", "-c:v", "copy"]
         if info.has_audio:
             command += ["-map", "0:a:0"]
-            if changes:
-                command += ["-af", ",".join(changes)]
-            if changes or info.audio_codec not in COPYABLE_AUDIO:
-                command += audio.AAC
-            else:
-                command += ["-c:a", "copy"]
+            command += ["-af", sound, *audio.AAC] if sound else ["-c:a", "copy"]
         ffmpeg([*command, "-movflags", "+faststart", out])
 
 
@@ -253,15 +264,17 @@ def spread(items: list, count: int) -> list:
     return [items[int((i + 0.5) * len(items) / count)] for i in range(count)]
 
 
-def lines_of(boxes: list[TextBox]) -> list[list[TextBox]]:
-    """Group boxes that sit on the same line of the screen."""
+def captions(boxes: list[TextBox]) -> list[list[TextBox]]:
+    """Group the readings of one caption: same line, about the same words, at different times."""
     groups: list[list[TextBox]] = []
     for box in boxes:
-        home = next((g for g in groups if same_line(g[0], box, 0.025)), None)
-        if home is None:
-            groups.append([box])
+        for group in groups:
+            alike = SequenceMatcher(None, group[0].text.lower(), box.text.lower()).ratio() >= SAME_WORDS
+            if alike and same_line(group[0], box, 0.025) and all(box.t != other.t for other in group):
+                group.append(box)
+                break
         else:
-            home.append(box)
+            groups.append([box])
     return groups
 
 
@@ -277,10 +290,11 @@ class TextCheck:
         return "remains" if self.still_covered else "unconfirmed" if self.lost else "fixed"
 
 
-def check_text(out: Path, a: Analysis, move: Transform, trim: float, seen: set[float]) -> TextCheck:
-    """Read the finished file, on frames that were not used to work out the move."""
-    info = probe(out)
-    stamps = frame_stamps(out)
+def check_text(
+    out: Path, a: Analysis, hidden: list[TextBox], move: Transform, trim: float, seen: set[float]
+) -> TextCheck:
+    """Read the finished file: on frames not used to work out the move, and wherever text was hidden before."""
+    info, stamps = probe(out), frame_stamps(out)
     fresh = [t for t in stamps if all(abs(t + trim - s) > SAME_TIME for s in seen)]
     exhaustive = len(fresh) < FRESH_FRAMES
     times = stamps if exhaustive else spread(fresh, CHECK_FRAMES)
@@ -288,22 +302,23 @@ def check_text(out: Path, a: Analysis, move: Transform, trim: float, seen: set[f
     covered = [b for b in reading.boxes if is_covered(b.rect, a.zones)]
     seen.update(t + trim for t in reading.seen)
 
-    # Every line that was hidden must be readable at its new place, at a time it is known to be on screen.
-    expected = [(line, spread(line, 3)) for line in lines_of(a.covered)]
-    wanted = sorted({max(0.0, b.t - trim) for _, picks in expected for b in picks})
+    wanted = sorted({max(0.0, b.t - trim) for b in hidden})
     frames = frames_at(out, info, wanted)
     found = dict(zip(wanted, read_frames([(t, frames[t][1]) for t in wanted])))
-    lost = []
-    for _, picks in expected:
-        matches = [
-            other
-            for b in picks
-            for other in found[max(0.0, b.t - trim)]
-            if same_line(TextBox(b.t, b.text, move.apply(b.rect)), other, 0.02)
-        ]
-        if not matches:
-            lost.append(picks[0].text)
-        covered += [m for m in matches if is_covered(m.rect, a.zones)]
+
+    def again(box: TextBox) -> bool:
+        """Is there text where this box must have gone? Also notes text there that is still covered."""
+        t, place = max(0.0, box.t - trim), move.apply(box.rect)
+        for read in (lambda: found[t], lambda: read_closer(t, frames[t][1], place)):
+            there = [other for other in read() if touches(other.rect, place)]
+            covered.extend(o for o in there if is_covered(o.rect, a.zones) and o not in covered)
+            if covered_fraction(place, [o.rect for o in there]) >= FOUND_AGAIN:
+                return True
+        return False
+
+    # A single frame can be misread, so a caption counts as found when one of its readings is found again.
+    ok = {id(box) for box in hidden if again(box)}
+    lost = [group[0].text for group in captions(hidden) if not any(id(box) in ok for box in group)]
     return TextCheck(covered, lost, len(reading.times), exhaustive)
 
 
@@ -317,7 +332,7 @@ def fix(
 ) -> Result:
     plan_paths(source, out, comparison, force)
     a = check(source, platforms, say)
-    result = Result(str(source), None, None, platforms, a.findings, a.notes)
+    result = Result(str(source), None, None, platforms, a.findings, a.notes, a.about_text)
     if not a.findings:
         return result
 
@@ -329,12 +344,18 @@ def fix(
         text.status, text.result = "remains", "the text fills too much of the frame to move it clear"
     black = a.opening if dark and a.opening.fixable else None
     if dark and not black:
-        dark.status, dark.result = "remains", "longer than 2 s, so it is left as it is"
+        dark.status = "remains"
+        dark.result = (
+            "no picture to start from" if a.opening.whole else "longer than 2 s, so it is left as it is"
+        )
     if not (move or black or level):
         return result
     trim = black.seconds if black and black.silent else 0.0
 
-    sound = audio.correction(source, a.loudness) if level else ""
+    sound = ""
+    if a.info.has_audio and (level or trim or a.info.audio_codec not in COPYABLE_AUDIO):
+        say("working out the sound")
+        sound = audio.correction(source, audio.measure(source, trim) if trim else a.loudness, trim)
     temporary = temporary_beside(out)
     try:
         say("writing the fixed video")
@@ -342,15 +363,18 @@ def fix(
         if move:
             say("reading the fixed video")
             seen = set(a.reading.seen)
-            seen_text = check_text(temporary, a, move, trim, seen)
+            hidden = list(a.covered)
+            seen_text = check_text(temporary, a, hidden, move, trim, seen)
             if seen_text.still_covered:
-                rects += [move.invert(b.rect) for b in seen_text.still_covered]
+                missed = [TextBox(b.t + trim, b.text, move.invert(b.rect)) for b in seen_text.still_covered]
+                rects += [b.rect for b in missed]
+                hidden += missed
                 again = reframe.solve(rects, a.zones, frame)
                 if again and again != move:
                     say("adjusting and writing it once more")
                     move = again
                     render(source, temporary, a, move, black, sound)
-                    seen_text = check_text(temporary, a, move, trim, seen)
+                    seen_text = check_text(temporary, a, hidden, move, trim, seen)
             _judge_text(text, seen_text, move)
             result.verification = {
                 "frames_read": seen_text.frames,
@@ -362,32 +386,37 @@ def fix(
             dark.result = (
                 "still starts black" if still else "cut" if trim else "first picture held over it, sound kept"
             )
-        if level:
+        if sound:
             now = audio.measure(temporary)
-            level.after = asdict(now)
-            level.status = "remains" if now.wrong else "fixed"
-            level.result = (
-                _loudness_problem(now) if now.wrong else f"{now.lufs:.1f} LUFS, peak {now.peak:.1f} dBTP"
-            )
+            if now.wrong and not level:  # it was fine, and cutting the start or encoding it changed that
+                level = Finding("loudness", _loudness_problem(now), before=asdict(a.loudness))
+                a.findings.append(level)
+            if level:
+                level.after = asdict(now)
+                level.status = "remains" if now.wrong else "fixed"
+                level.result = (
+                    f"now {_loudness_problem(now)}"
+                    if now.wrong
+                    else f"{now.lufs:.1f} LUFS, peak {now.peak:.1f} dBTP"
+                )
         publish(temporary, out, force)
         result.output = str(out)
     finally:
         temporary.unlink(missing_ok=True)
 
     if comparison and any(f.status == "fixed" for f in a.findings):
-        if not a.info.vertical:
-            a.notes.append("the before/after clip is only made for 9:16 video")
-            return result
         say("making the before/after clip")
-        temporary = temporary_beside(comparison)
+        temporary = None
         try:
+            temporary = temporary_beside(comparison)
             make_comparison(source, out, temporary, a, trim)
             publish(temporary, comparison, force)
             result.comparison = str(comparison)
-        except VideolintError as error:
-            a.notes.append(f"comparison failed: {error}")
+        except (VideolintError, OSError) as error:  # the fixed video is done and stays
+            result.comparison_error = str(error)
         finally:
-            temporary.unlink(missing_ok=True)
+            if temporary:
+                temporary.unlink(missing_ok=True)
     return result
 
 

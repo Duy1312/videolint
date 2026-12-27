@@ -74,3 +74,22 @@ def test_silent_until(clip):
     assert not audio.silent_until(late, 0.8)
     hush = clip(audio=f"{TONE},volume=0:enable='lt(t,1)'", name="hush.mp4")
     assert audio.silent_until(hush, 0.8)
+
+
+def test_sound_above_zero_lufs(clip):
+    square = "0.99*sgn(sin(2*PI*1000*t))"
+    path = clip(audio=f"aevalsrc='{square}|{square}':s=48000")
+    level = audio.measure(path)
+    assert level.lufs > 0
+    assert corrected(path, level).state == "ok"
+
+
+def test_result_is_near_the_target_not_just_inside_the_limits(clip):
+    """Wide dynamics: loudnorm alone lands more than 1 LU away."""
+    wide = "0.05*sin(2*PI*300*t)*(1+18*lt(mod(t,3),0.05))"
+    path = clip(audio=f"aevalsrc='{wide}':s=48000", seconds=8)
+    level = audio.measure(path)
+    plain = path.with_name("plain.m4a")
+    ffmpeg(["-i", path, "-vn", "-af", f"{level.filter()},aresample=48000", *audio.AAC, plain])
+    assert abs(audio.measure(plain).lufs + 14) > 1
+    assert corrected(path, level).lufs == pytest.approx(-14, abs=1)

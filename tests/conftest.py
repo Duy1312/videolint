@@ -99,5 +99,7 @@ def packets(path: Path) -> list[bytes]:
 
 
 def sound(path: Path) -> np.ndarray:
-    raw = ffmpeg(["-i", path, "-map", "0:a:0", "-ac", 1, "-ar", 48000, "-f", "f32le", "-"]).stdout
+    """Mono samples from time 0 on, with silence for any gap before the sound starts."""
+    late = "aresample=48000:async=1:first_pts=0"
+    raw = ffmpeg(["-i", path, "-map", "0:a:0", "-af", late, "-ac", 1, "-f", "f32le", "-"]).stdout
     return np.frombuffer(raw, np.float32)

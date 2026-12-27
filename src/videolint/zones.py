@@ -16,6 +16,7 @@ PLATFORMS: dict[str, list[Rect]] = {
     "shorts": [(0, 0, 1, 0.08), (0.85, 0.42, 1, 0.90), (0, 0.74, 0.85, 0.92), (0, 0.92, 1, 1)],
 }
 COVERED = 0.10
+ROUNDING = 1e-9
 
 
 def zones_for(names: list[str]) -> list[Rect]:
@@ -46,4 +47,4 @@ def covered_fraction(box: Rect, zones: list[Rect]) -> float:
 
 
 def is_covered(box: Rect, zones: list[Rect]) -> bool:
-    return covered_fraction(box, zones) > COVERED
+    return covered_fraction(box, zones) > COVERED + ROUNDING
