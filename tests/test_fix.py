@@ -76,6 +76,21 @@ def test_sound_that_is_over_before_the_cut(clip, tmp_path):
     assert not probe(tmp_path / "out.mp4").has_audio
 
 
+def test_sound_that_starts_after_the_cut_is_kept(clip, tmp_path):
+    source = clip(filters=BLACK, audio=GOOD_SOUND, audio_filters="atrim=start=1.2")
+    assert status(repair(source)) == {"opening": "fixed"}
+    out = tmp_path / "out.mp4"
+    assert np.argmax(np.abs(sound(out)) > 0.05) / 48000 == pytest.approx(0.4, abs=0.005)
+
+
+def test_every_frame_is_checked_when_some_are_one_millisecond_apart(clip):
+    close = "settb=1/1000,setpts='if(lt(N,3),N,PTS)'"
+    extra = ["-fps_mode", "passthrough", "-enc_time_base:v", "1/1000"]
+    # the filter also sets the times of the caption, so it covers the whole clip
+    result = repair(clip(LOW, filters=close, seconds=0.24, fps=25, extra=extra))
+    assert result.ok and result.verification == {"frames_read": 6, "frames": "all"}
+
+
 def test_late_picture_is_looked_at_to_its_end(clip, tmp_path):
     late = tmp_path / "late.mp4"
     source = clip(Words("Then the ships", 0.8, 1.2), seconds=2)

@@ -14,6 +14,7 @@ import numpy as np
 from av.stream import Disposition
 
 ANALYSIS_WIDTH = 540
+ROUNDING = 0.0004  # seconds; timestamps this close are the same. Frames can be 1 ms apart.
 SHOWINFO = re.compile(r"^\[Parsed_showinfo_\d+ @ \w+\] n: *\d+ pts: *\S+ pts_time:(\S+)", re.MULTILINE)
 
 
@@ -47,8 +48,8 @@ class Probe:
         return self.stamps[0]
 
     def shown(self, t: float) -> float:
-        """Timestamp of the frame on screen at `t`."""
-        return self.stamps[max(0, bisect_right(self.stamps, t + 0.001) - 1)]
+        """Timestamp of the frame on screen at `t`. A timestamp from `stamps` gives itself."""
+        return self.stamps[max(0, bisect_right(self.stamps, t + ROUNDING) - 1)]
 
     @property
     def odd(self) -> bool:
@@ -133,14 +134,14 @@ def frames_at(path: Path, info: Probe, times: list[float]) -> dict[float, tuple[
     """For each requested time, the frame on screen then and its real timestamp."""
     shown = {t: info.shown(t) for t in times}
     wanted = sorted(set(shown.values()))
-    starts = [t - 0.0005 for t in wanted]
+    starts = [t - ROUNDING for t in wanted]
 
     def picks(low: int, high: int) -> str:
         """The first frame past each start. A balanced tree, since ffmpeg rejects long flat expressions."""
         if high - low == 1:
-            return f"gte(t,{starts[low]:.5f})*lt(prev_t,{starts[low]:.5f})"
+            return f"gte(t,{starts[low]:.6f})*lt(prev_t,{starts[low]:.6f})"
         middle = (low + high) // 2
-        return f"if(lt(t,{starts[middle]:.5f}),{picks(low, middle)},{picks(middle, high)})"
+        return f"if(lt(t,{starts[middle]:.6f}),{picks(low, middle)},{picks(middle, high)})"
 
     frames = small_frames(path, info, wanted[-1] + 1, f"eq(n,0)+{picks(0, len(starts))}")
     if not frames:

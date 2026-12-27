@@ -78,3 +78,18 @@ def test_folder_is_not_a_file(tmp_path):
 def test_display_width_is_not_rounded_to_even(clip):
     info = probe(clip(filters="setsar=361/360:max=1000", seconds=0.2))
     assert (info.width, info.height, info.odd) == (361, 640, True)
+
+
+CLOSE = "settb=1/1000,setpts='if(lt(N,3),N,PTS)'"  # the first three frames are 1 ms apart
+
+
+def test_frames_one_millisecond_apart(clip):
+    first = f"drawbox=c=white:t=fill:enable='eq(n,0)',{CLOSE}"
+    path = clip(
+        filters=first, seconds=0.24, fps=25, extra=["-fps_mode", "passthrough", "-enc_time_base:v", "1/1000"]
+    )
+    info = probe(path)
+    assert info.stamps == pytest.approx([0, 0.001, 0.002, 0.12, 0.16, 0.2])
+    frames = frames_at(path, info, list(info.stamps))
+    assert [frames[t][0] for t in info.stamps] == pytest.approx(info.stamps)
+    assert [frames[t][1].mean() > 200 for t in info.stamps] == [True] + [False] * 5

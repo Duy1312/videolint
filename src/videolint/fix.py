@@ -12,7 +12,7 @@ from pathlib import Path
 from . import audio, opening, reframe
 from .audio import Loudness
 from .compare import make_comparison
-from .media import Probe, VideolintError, ffmpeg, frames_at, probe
+from .media import ROUNDING, Probe, VideolintError, ffmpeg, frames_at, probe
 from .opening import BlackOpening
 from .reframe import Transform
 from .text import MIN_HEIGHT, Reading, TextBox, read_closer, read_frames, read_text, sample_times
@@ -229,14 +229,14 @@ def render(
     trim = black.seconds if black and black.silent else 0.0
     with tempfile.TemporaryDirectory(prefix="videolint-") as folder:
         if trim:
-            graph.append(f"[{video}]trim=start={trim - 0.001:.4f},setpts=PTS-{trim:.6f}/TB[opened]")
+            graph.append(f"[{video}]trim=start={trim - ROUNDING:.6f},setpts=PTS-{trim:.6f}/TB[opened]")
             video = "opened"
         elif black:
             # Lay the first visible frame over the black ones, so that no timestamp changes.
             graph.append(
                 f"[{video}]split[all][later];"
-                f"[later]trim=start={black.seconds - 0.001:.4f},trim=end_frame=1,setpts=0[still];"
-                f"[all][still]overlay=enable='lt(t,{black.seconds - 0.001:.4f})'[opened]"
+                f"[later]trim=start={black.seconds - ROUNDING:.6f},trim=end_frame=1,setpts=0[still];"
+                f"[all][still]overlay=enable='lt(t,{black.seconds - ROUNDING:.6f})'[opened]"
             )
             video = "opened"
         if move:

@@ -105,7 +105,7 @@ def correction(path: Path, level: Loudness, start: float = 0.0) -> str:
 
 def over(path: Path, seconds: float) -> bool:
     """True when the sound track has nothing left at `seconds`, not even silence."""
-    rest = ["-af", f"atrim=start={seconds:.6f}:duration=0.1", "-f", "f32le", "-"]
+    rest = ["-af", f"atrim=start={seconds:.6f},atrim=end_sample=1", "-f", "f32le", "-"]
     return not ffmpeg(["-i", path, "-map", "0:a:0", *rest]).stdout
 
 
