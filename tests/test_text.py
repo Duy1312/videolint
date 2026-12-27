@@ -2,13 +2,13 @@ import pytest
 from conftest import Words
 
 from videolint.media import frames_at, probe
-from videolint.text import read_closer, read_frame, read_text, sample_times
+from videolint.text import neighbours, read_closer, read_frame, read_text, sample_times
 from videolint.zones import covered_fraction, is_covered, zones_for
 
 
 def read(path):
     info = probe(path)
-    return read_text(path, info, sample_times(info.duration))
+    return read_text(path, info, sample_times(info.end, info.start))
 
 
 def test_overlapping_zones_are_counted_once():
@@ -66,3 +66,17 @@ def test_reading_closer_gives_places_in_the_whole_frame(clip, y):
     frame = frames_at(path, probe(path), [1])[1][1]
     whole, close = read_frame(1, frame)[0], read_closer(1, frame, (0.2, y - 0.02, 0.8, y + 0.02))[0]
     assert close.rect == pytest.approx(whole.rect, abs=0.01)
+
+
+def test_samples_start_with_the_picture():
+    times = sample_times(3.0, 1.0)
+    assert times[0] == 1.0 and len(times) == 6 and 2.6 < times[-1] < 3.0
+
+
+def test_neighbours_come_from_the_usable_frames(clip):
+    info = probe(clip(seconds=1, fps=10))
+    every = list(info.stamps)
+    assert neighbours(0.5, info, every) == pytest.approx([0.3, 0.7])
+    assert neighbours(0.0, info, every) == pytest.approx([0.2])
+    assert neighbours(0.5, info, [t for t in every if t > 0.35]) == pytest.approx([0.4, 0.7])
+    assert neighbours(0.5, info, []) == []

@@ -65,7 +65,8 @@ def read_frame(t: float, frame: np.ndarray, shortest: int = SHORTEST) -> list[Te
     try:
         result = _engine()(np.ascontiguousarray(frame), use_cls=False)
     except Exception as error:  # the engine wraps its failures in classes of its own
-        raise VideolintError(f"text recognition failed: {error}") from error
+        lines = str(error).strip().splitlines() or [type(error).__name__]  # may hold a whole traceback
+        raise VideolintError(f"text recognition failed: {lines[-1].strip()}") from error
     if result.boxes is None or result.txts is None:
         return []
     boxes = []
@@ -109,36 +110,51 @@ def same_line(a: TextBox, b: TextBox, tolerance: float) -> bool:
     return abs(a.middle - b.middle) <= tolerance and min(a.rect[2], b.rect[2]) > max(a.rect[0], b.rect[0])
 
 
-def sample_times(duration: float) -> list[float]:
+def sample_times(end: float, start: float = 0.0) -> list[float]:
     """Evenly spaced times: two a second, spread wider in long videos."""
-    last = max(duration - 0.05, 0.0)
-    count = int(min(MOST_SAMPLES, max(6, duration * 2)))
-    step = last / count
-    return [round(step * i, 4) for i in range(count)]
+    length = max(end - 0.05 - start, 0.0)
+    count = int(min(MOST_SAMPLES, max(6, (end - start) * 2)))
+    return [round(start + length / count * i, 4) for i in range(count)]
 
 
-def read_text(path: Path, info: Probe, times: list[float], min_height: float = MIN_HEIGHT) -> Reading:
-    """Text laid over the video at the given times. Signs inside a moving shot are left out."""
-    last = max(info.duration - 0.05, 0.0)
-    around = {t: [max(0.0, t - NEIGHBOUR), min(last, t + NEIGHBOUR)] for t in times}
-    frames = frames_at(path, info, times + [n for pair in around.values() for n in pair])
-    asked = {frames[t][0]: t for t in times}  # by real timestamp; several times can land on one frame
-    around = {stamp: around[t] for stamp, t in asked.items()}
-    kept_times = sorted(asked)
-    found = read_frames([(stamp, frames[asked[stamp]][1]) for stamp in kept_times])
+def neighbours(t: float, info: Probe, usable: list[float]) -> list[float]:
+    """The frames shortly before and after `t`, as far as there are usable ones."""
+    found = []
+    for side in (-1, 1):
+        shown = info.shown(t + side * NEIGHBOUR)
+        near = [s for s in usable if 0 < (s - t) * side <= 2 * NEIGHBOUR]
+        if shown != t and shown in usable:
+            found.append(shown)
+        elif near:
+            found.append(min(near, key=lambda s: abs(s - t - side * NEIGHBOUR)))
+    return found
+
+
+def read_text(
+    path: Path,
+    info: Probe,
+    times: list[float],
+    min_height: float = MIN_HEIGHT,
+    usable: list[float] | None = None,
+) -> Reading:
+    """Text laid over the video at the given times. Signs inside a moving shot are left out.
+
+    `usable`: the frames that may be looked at besides those asked for; all of them by default.
+    """
+    asked = sorted({info.shown(t) for t in times})
+    around = {t: neighbours(t, info, list(info.stamps) if usable is None else usable) for t in asked}
+    frames = frames_at(path, info, sorted({*asked, *(n for near in around.values() for n in near)}))
+    found = read_frames([(t, frames[t][1]) for t in asked])
     boxes = [box for group in found for box in group if box.rect[3] - box.rect[1] >= min_height]
 
     once = [b for b in boxes if not any(o.t != b.t and same_line(b, o, 0.025) for o in boxes)]
-    look = sorted({n for b in once for n in around[b.t] if frames[n][0] != b.t})
+    look = sorted({n for b in once for n in around[b.t]})
     nearby = dict(zip(look, read_frames([(n, frames[n][1]) for n in look])))
 
     def stays(box: TextBox) -> bool:
-        """A caption stays put for a moment; a sign in a moving shot does not."""
-        return any(same_line(box, other, 0.01) for n in around[box.t] for other in nearby.get(n, []))
+        """A caption stays put for a moment; a sign in a moving shot does not. Kept when nothing can tell."""
+        near = around[box.t]
+        return not near or any(same_line(box, other, 0.01) for n in near for other in nearby[n])
 
     dropped = {id(b) for b in once if not stays(b)}
-    return Reading(
-        [b for b in boxes if id(b) not in dropped],
-        kept_times,
-        sorted({*kept_times, *(frames[n][0] for n in look)}),
-    )
+    return Reading([b for b in boxes if id(b) not in dropped], asked, sorted({*asked, *look}))

@@ -54,7 +54,7 @@ videolint demo [FOLDER]  try it on a sample clip
 
 Exit code: 0 clean or all fixed, 1 problems remain, 2 could not run. That makes `videolint check` usable in CI.
 
-On a 16-thread laptop, a 60-second 1080x1920 clip takes just under a minute, with the before/after clip. About a third of
+On a 16-thread laptop, a 60-second 1080x1920 clip takes 45 to 55 seconds, with the before/after clip. About a third of
 that is the second look at the finished file.
 
 ## Limits

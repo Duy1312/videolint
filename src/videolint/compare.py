@@ -193,14 +193,14 @@ def make_comparison(before: Path, after: Path, out: Path, analysis, trim: float)
     """`trim`: seconds that were cut from the start of `after`."""
     info, text = analysis.info, analysis.finding("text")
     marks, begin, offset = [], 0.0, 0.0
-    length = min(LONGEST, info.duration - trim)
+    length = min(LONGEST, info.end - trim)
     if text and text.status == "fixed":
         times = analysis.reading.times
-        begin = best_window(sorted({b.t for b in analysis.covered}), info.duration, trim, length)
+        begin = best_window(sorted({b.t for b in analysis.covered}), info.end, trim, length)
         offset = begin - trim
         for i, t in enumerate(times):
             start = (times[i - 1] + t) / 2 if i else 0.0
-            end = (t + times[i + 1]) / 2 if i + 1 < len(times) else info.duration
+            end = (t + times[i + 1]) / 2 if i + 1 < len(times) else info.end
             start, end = max(0.0, start - begin), min(length, end - begin)
             if end <= start:
                 continue
@@ -219,10 +219,12 @@ def make_comparison(before: Path, after: Path, out: Path, analysis, trim: float)
         both.paste(screen, (RIGHT, TOP))
         both.save(ui, compress_level=1)
         backdrop(facts(analysis.findings)).save(top, compress_level=1)
+        zoom = min(PHONE[0] / info.width, PHONE[1] / info.height)
+        width, height = (max(2, round(side * zoom / 2) * 2) for side in (info.width, info.height))
         # start_time=0: a picture that starts after the sound must not be pulled forward
         fit = (
-            f"scale={PHONE[0]}:{PHONE[1]}:force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={PHONE[0]}:{PHONE[1]}:-1:-1,setsar=1,fps=30:start_time=0"
+            f"scale={width}:{height}:flags=lanczos,setsar=1,"
+            f"pad={PHONE[0]}:{PHONE[1]}:-1:-1,fps=30:start_time=0"
         )
         graph = [
             f"color=black:s={CANVAS[0]}x{CANVAS[1]}:r=30:d={length:.3f}[base]",

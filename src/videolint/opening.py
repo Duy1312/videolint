@@ -48,7 +48,7 @@ def detect(path: Path, info: Probe) -> BlackOpening | None:
     if dark == 0:
         return None
     if dark == len(frames):
-        return BlackOpening(min(info.duration, LONGEST + 0.5), None, whole=True)
+        return BlackOpening(min(info.end, LONGEST + 0.5), None, whole=True)
     seconds = frames[dark][0]
     silent = not info.has_audio or silent_until(path, seconds)
     return BlackOpening(seconds, silent)

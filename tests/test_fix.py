@@ -68,6 +68,35 @@ def test_silent_black_is_cut_from_picture_and_sound(clip, tmp_path):
     assert stamps(tmp_path / "out.mp4")[0] == 0
 
 
+def test_sound_that_is_over_before_the_cut(clip, tmp_path):
+    hush = "anullsrc=r=48000,atrim=end=0.4"
+    result = repair(clip(filters=BLACK, audio=hush, seconds=1.3))
+    assert status(result) == {"opening": "fixed"} and result.ok
+    assert any("so the new file has none" in note for note in result.notes)
+    assert not probe(tmp_path / "out.mp4").has_audio
+
+
+def test_late_picture_is_looked_at_to_its_end(clip, tmp_path):
+    late = tmp_path / "late.mp4"
+    source = clip(Words("Then the ships", 0.8, 1.2), seconds=2)
+    ffmpeg(
+        [
+            "-itsoffset",
+            1,
+            "-i",
+            source,
+            "-f",
+            "lavfi",
+            "-i",
+            GOOD_SOUND + ",atrim=end=3",
+            "-c:v",
+            "copy",
+            late,
+        ]
+    )
+    assert status(repair(late)) == {"text": "fixed"}
+
+
 def test_black_with_sound_keeps_the_timeline(clip, tmp_path):
     source = clip(filters=BLACK, audio=GOOD_SOUND)
     assert status(repair(source)) == {"opening": "fixed"}
@@ -268,23 +297,37 @@ def patched(monkeypatch, *later):
 HIDDEN = TextBox(1.0, "stray", (0.3, 0.80, 0.6, 0.84))
 
 
-def test_second_try_succeeds(clip, monkeypatch):
-    """A line that was missed in the input shows up in the output; then it must be fixed and found again too."""
-    real, first = fix.read_text, []
+def miss_in_the_input(monkeypatch, word):
+    """The first look at the input does not see `word`. Returns the readings of the output as they are made."""
+    real, later = fix.read_text, []
 
-    def misses_a_line(path, info, times, *rest):
+    def reader(path, info, times, *rest):
         reading = real(path, info, times, *rest)
-        if not rest:
-            return Reading([b for b in reading.boxes if "Down" not in b.text], reading.times, reading.seen)
-        first.append(reading)
-        return reading
+        if rest:
+            later.append(reading)
+            return reading
+        return Reading([b for b in reading.boxes if word not in b.text], reading.times, reading.seen)
 
-    monkeypatch.setattr(fix, "read_text", misses_a_line)
+    monkeypatch.setattr(fix, "read_text", reader)
+    return later
+
+
+def test_second_try_succeeds(clip, monkeypatch):
+    """A line that was missed in the input shows up in the output; then it must be fixed too."""
+    later = miss_in_the_input(monkeypatch, "Down")
     source = clip(Words("Then the ships", 0.77), Words("Down here too", 0.85))
     result = repair(source)
-    assert len(first) == 2
+    assert len(later) == 2
     assert status(result) == {"text": "fixed"}
     assert fix.check(source.with_name("out.mp4"), ALL).findings == []
+
+
+def test_line_found_by_the_second_try_must_be_read_again_too(clip, monkeypatch):
+    miss_in_the_input(monkeypatch, "Down")
+    source = clip(Words("Then the ships", 0.77), Words("Down here too", 0.85))
+    lose(monkeypatch, "Down")
+    text = repair(source).findings[0]
+    assert text.status == "unconfirmed" and text.after["not_read_again"] == ["Down here too"]
 
 
 def test_second_try_fails(clip, monkeypatch):
@@ -333,10 +376,11 @@ def test_every_hidden_caption_must_be_read_again(clip, monkeypatch):
     assert text.status == "unconfirmed" and text.after["not_read_again"] == ["long rope"]
 
 
-def test_captions_groups_misreadings_but_not_neighbours():
-    a, b = (0.2, 0.760, 0.8, 0.776), (0.2, 0.783, 0.8, 0.799)
-    boxes = [TextBox(0, "Then the ships", a), TextBox(1, "Then the shlps", a), TextBox(0, "came back", b)]
-    assert [len(g) for g in fix.captions(boxes)] == [2, 1]
+def test_similar_captions_do_not_stand_in_for_each_other(clip, monkeypatch):
+    source = clip(Words("one ship", 0.8, 0, 1.5), Words("two ships", 0.8, 1.5))
+    lose(monkeypatch, "two")
+    text = repair(source).findings[0]
+    assert text.status == "unconfirmed" and text.after["not_read_again"] == ["two ships"]
 
 
 def test_check_of_the_output_uses_new_frames_only(clip, monkeypatch):
@@ -348,5 +392,16 @@ def test_check_of_the_output_uses_new_frames_only(clip, monkeypatch):
     result = repair(source)
     assert result.verification["frames"] == "not used for the fix"
     before, after = readings
-    assert not {round(t, 3) for t in before.seen} & {round(t, 3) for t in after.times}
+    assert not {round(t, 3) for t in before.seen} & {round(t, 3) for t in after.seen}
     assert len(after.times) == result.verification["frames_read"] == 24
+
+
+def test_neighbours_in_the_output_are_new_frames_too(clip, monkeypatch):
+    """A sign that shows for an instant makes the check look at the frames around it."""
+    source = clip(LOW, Words("A SIGN", 0.4, 0.17, 0.24))
+    readings, real = [], fix.read_text
+    monkeypatch.setattr(fix, "read_text", lambda *a: readings.append(real(*a)) or readings[-1])
+    assert repair(source).verification["frames"] == "not used for the fix"
+    before, after = readings
+    assert len(after.seen) > len(after.times)
+    assert not {round(t, 3) for t in before.seen} & {round(t, 3) for t in after.seen}

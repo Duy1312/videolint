@@ -1,7 +1,7 @@
 import pytest
 from conftest import Words
 
-from videolint.media import VideolintError, ffmpeg, frame_stamps, frames_at, probe
+from videolint.media import VideolintError, ffmpeg, frames_at, probe
 
 
 def test_rotated_phone_clip_is_reported_as_it_is_shown(clip, tmp_path):
@@ -41,12 +41,12 @@ def test_frames_at_returns_the_frame_shown_then(clip):
 
 def test_frame_stamps_match_what_the_filters_see(clip):
     path = clip(seconds=1, fps=25)
-    assert frame_stamps(path) == pytest.approx([i / 25 for i in range(25)], abs=0.001)
+    assert probe(path).stamps == pytest.approx([i / 25 for i in range(25)], abs=0.001)
 
 
 def test_uneven_frame_times(clip):
     path = clip(filters="select='not(mod(n,6))+gt(mod(t,1),0.7)'", extra=["-fps_mode", "vfr"], seconds=2)
-    stamps = frame_stamps(path)
+    stamps = probe(path).stamps
     frames = frames_at(path, probe(path), stamps)
     assert [frames[t][0] for t in stamps] == pytest.approx(stamps, abs=0.001)
     assert frames_at(path, probe(path), [0.19])[0.19][0] == 0  # the first frame is still on screen
@@ -58,7 +58,8 @@ def test_picture_that_starts_after_the_sound(clip, tmp_path):
     ffmpeg(
         ["-itsoffset", "0.5", "-i", source, "-i", source, "-map", "0:v", "-map", "1:a", "-c", "copy", path]
     )
-    assert frame_stamps(path)[0] == pytest.approx(0.5, abs=0.03)
+    info = probe(path)
+    assert (info.start, info.end) == pytest.approx((0.5, 3.5), abs=0.04)
     frames = frames_at(path, probe(path), [1.3, 1.7])
     assert [frames[t][1].max() > 230 for t in (1.3, 1.7)] == [False, True]
 
@@ -72,3 +73,8 @@ def test_metadata_is_not_taken_for_frame_times(clip, comment):
 def test_folder_is_not_a_file(tmp_path):
     with pytest.raises(VideolintError, match="is not a file"):
         probe(tmp_path)
+
+
+def test_display_width_is_not_rounded_to_even(clip):
+    info = probe(clip(filters="setsar=361/360:max=1000", seconds=0.2))
+    assert (info.width, info.height, info.odd) == (361, 640, True)

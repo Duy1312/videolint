@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,12 +23,16 @@ class VideolintError(Exception):
 
 @dataclass(frozen=True)
 class Probe:
-    """Width and height are as displayed: rotation and non-square pixels are applied."""
+    """Width and height are as displayed: rotation and non-square pixels are applied.
+
+    Times are on the clock that picture and sound share, so the first frame need not be at 0.
+    """
 
     width: int
     height: int
     fps: float
-    duration: float
+    stamps: tuple[float, ...]  # when each frame appears
+    end: float  # when the last frame ends
     audio_codec: str | None  # of the first sound track
     audio_tracks: int
     hdr: bool
@@ -36,6 +41,14 @@ class Probe:
     @property
     def has_audio(self) -> bool:
         return self.audio_codec is not None
+
+    @property
+    def start(self) -> float:
+        return self.stamps[0]
+
+    def shown(self, t: float) -> float:
+        """Timestamp of the frame on screen at `t`."""
+        return self.stamps[max(0, bisect_right(self.stamps, t + 0.001) - 1)]
 
     @property
     def odd(self) -> bool:
@@ -78,20 +91,18 @@ def probe(path: Path) -> Probe:
             width, height = frame.width, frame.height
             aspect = stream.sample_aspect_ratio
             if aspect and aspect != 1:
-                width = round(width * float(aspect) / 2) * 2
+                width = round(width * float(aspect))
             if frame.rotation % 180:
                 width, height = height, width
-            duration = float(stream.duration * stream.time_base) if stream.duration else 0.0
-            if not duration and container.duration:
-                duration = container.duration / av.time_base
-            if not duration:
-                raise VideolintError(f"cannot tell how long {path} is")
+            fps = float(stream.average_rate or stream.guessed_rate or 30)
+            stamps, end = _timeline(path, 1 / fps)
             alpha = any(c.is_alpha for c in frame.format.components)
             return Probe(
                 width=width,
                 height=height,
-                fps=float(stream.average_rate or stream.guessed_rate or 30),
-                duration=duration,
+                fps=fps,
+                stamps=stamps,
+                end=end,
                 audio_codec=container.streams.audio[0].codec_context.name
                 if container.streams.audio
                 else None,
@@ -120,10 +131,7 @@ def small_frames(path: Path, info: Probe, until: float, select: str = "1") -> li
 
 def frames_at(path: Path, info: Probe, times: list[float]) -> dict[float, tuple[float, np.ndarray]]:
     """For each requested time, the frame on screen then and its real timestamp."""
-    stamps = np.array(frame_stamps(path))
-    if not len(stamps):
-        raise VideolintError(f"no readable picture in {path}")
-    shown = {t: float(stamps[max(0, np.searchsorted(stamps, t + 0.001, "right") - 1)]) for t in times}
+    shown = {t: info.shown(t) for t in times}
     wanted = sorted(set(shown.values()))
     starts = [t - 0.0005 for t in wanted]
 
@@ -141,31 +149,23 @@ def frames_at(path: Path, info: Probe, times: list[float]) -> dict[float, tuple[
     return {t: frames[int(np.abs(read - stamp).argmin())] for t, stamp in shown.items()}
 
 
-def _picture_packets(path: Path) -> tuple[list[tuple[float, float]], float]:
-    """(start, length) of every frame as ffmpeg filters see it, and the length the file claims to have."""
-    try:
-        with av.open(str(path)) as container:
-            stream = next(s for s in container.streams.video if not s.disposition & Disposition.attached_pic)
-            start, base = (container.start_time or 0) / av.time_base, stream.time_base
-            packets = [
-                (float(p.pts * base) - start, float((p.duration or 0) * base))
-                for p in container.demux(stream)
-                if p.pts is not None and not p.is_discard
-            ]
-            return sorted(packets), float((stream.duration or 0) * base)
-    except av.error.FFmpegError as error:
-        raise VideolintError(f"cannot read {path}: {error.strerror}") from error
+def _timeline(path: Path, frame: float) -> tuple[tuple[float, ...], float]:
+    """When each frame appears, as ffmpeg filters see it, and when the last one ends.
 
-
-def frame_stamps(path: Path) -> list[float]:
-    return [start for start, _ in _picture_packets(path)[0]]
-
-
-def check_complete(path: Path) -> None:
-    """Refuse half-copied files. ffmpeg reads them without a word and stops where the data stops."""
-    packets, claimed = _picture_packets(path)
-    there = max((start + length for start, length in packets), default=0.0) - (
-        packets[0][0] if packets else 0
-    )
-    if claimed - there > 0.5:
-        raise VideolintError(f"{path} is incomplete: {there:.1f} of {claimed:.1f} s can be read")
+    Refuses half-copied files. ffmpeg reads them without a word and stops where the data stops.
+    """
+    with av.open(str(path)) as container:
+        stream = next(s for s in container.streams.video if not s.disposition & Disposition.attached_pic)
+        zero, base = (container.start_time or 0) / av.time_base, stream.time_base
+        packets = sorted(
+            (float(p.pts * base) - zero, float((p.duration or 0) * base) or frame)
+            for p in container.demux(stream)
+            if p.pts is not None and not p.is_discard
+        )
+        if not packets:
+            raise VideolintError(f"no readable picture in {path}")
+        end = max(start + length for start, length in packets)
+        there, claimed = end - packets[0][0], float((stream.duration or 0) * base)
+        if claimed - there > 0.5:
+            raise VideolintError(f"{path} is incomplete: {there:.1f} of {claimed:.1f} s can be read")
+        return tuple(start for start, _ in packets), end

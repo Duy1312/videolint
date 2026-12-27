@@ -9,7 +9,7 @@ import pytest
 from conftest import GOOD_SOUND, Words, pictures, sound
 
 from videolint import cli, fix, text
-from videolint.compare import LEFT, RIGHT, TOP, best_window, facts
+from videolint.compare import LEFT, PHONE, RIGHT, TOP, best_window, facts
 from videolint.fix import Finding
 from videolint.media import VideolintError, ffmpeg, probe
 
@@ -98,7 +98,7 @@ def test_comparison_shows_the_same_moment_on_both_phones(clip, tmp_path):
     out = tmp_path / "clip.before-after.mp4"
     info = probe(out)
     assert (info.width, info.height) == (1920, 1080)
-    assert info.duration == pytest.approx(2.2, abs=0.1)
+    assert info.end == pytest.approx(2.2, abs=0.1)
     for at in (0.1, 0.9, 1.9):
         left, right = phones(out, at)
         assert np.abs(left - right).max() < 12
@@ -113,7 +113,7 @@ def test_comparison_of_an_opening_starts_at_zero(clip, tmp_path):
 
 def test_comparison_is_at_most_eight_seconds(clip, tmp_path):
     assert cli.main(["fix", str(clip(LOW, seconds=10, fps=10))]) == 0
-    assert probe(tmp_path / "clip.before-after.mp4").duration == pytest.approx(8, abs=0.1)
+    assert probe(tmp_path / "clip.before-after.mp4").end == pytest.approx(8, abs=0.1)
 
 
 def test_facts_list_only_what_was_fixed():
@@ -145,10 +145,28 @@ def test_failed_comparison_keeps_the_fixed_video(clip, tmp_path, monkeypatch, ca
     assert not list(tmp_path.glob(".videolint-*"))
 
 
+def picture_rows(comparison):
+    """Rows of each phone, on a column free of app buttons, that show the blue of the test clip."""
+    frame = pictures(comparison)[3][1].astype(int)
+    columns = [frame[TOP : TOP + PHONE[1], x + 380] for x in (LEFT, RIGHT)]
+    # the app interface darkens the picture, so look at the hue; black bars and the menu have none
+    return [int((column[:, 2] - column[:, 0] > 12).sum()) for column in columns]
+
+
 def test_comparison_of_a_landscape_video(clip, tmp_path):
     assert cli.main(["fix", str(clip(size=(640, 360), audio="sine=r=48000,volume=-14dB", seconds=1))]) == 0
-    info = probe(tmp_path / "clip.before-after.mp4")
-    assert (info.width, info.height) == (1920, 1080)
+    out = tmp_path / "clip.before-after.mp4"
+    assert (probe(out).width, probe(out).height) == (1920, 1080)
+    assert picture_rows(out) == pytest.approx([522 * 360 / 640] * 2, abs=6)
+
+
+def test_comparison_of_square_pixels_that_are_not_square(clip, tmp_path):
+    """Stored 320x320, shown 180x320: fills the phone from top to bottom."""
+    source = clip(size=(320, 320), filters="setsar=9/16", audio="sine=r=48000,volume=-14dB", seconds=1)
+    assert cli.main(["fix", str(source)]) == 0
+    assert picture_rows(tmp_path / "clip.before-after.mp4") == pytest.approx(
+        [PHONE[1] - 70] * 2, abs=6
+    )  # 70: the menu bar
 
 
 def test_comparison_keeps_sound_and_picture_together(clip, tmp_path):
@@ -166,6 +184,31 @@ def test_comparison_keeps_sound_and_picture_together(clip, tmp_path):
     assert white == pytest.approx(loud, abs=0.05)
     with av.open(str(out)) as c:
         assert c.streams.audio[0].start_time == 0  # nothing is lost before the first picture
+
+
+def test_comparison_of_a_late_picture_reaches_its_end(clip, tmp_path):
+    flash = "drawbox=c=white:t=fill:enable='gte(t,1.8)'"
+    late = tmp_path / "late.mp4"
+    beep = "sine=r=48000:d=2.5,volume=-14dB"
+    ffmpeg(
+        [
+            "-itsoffset",
+            0.5,
+            "-i",
+            clip(filters=flash, seconds=2),
+            "-f",
+            "lavfi",
+            "-i",
+            beep,
+            "-c:v",
+            "copy",
+            late,
+        ]
+    )
+    assert cli.main(["fix", str(late)]) == 0
+    out = tmp_path / "late.before-after.mp4"
+    assert probe(out).end == pytest.approx(2.5, abs=0.05)
+    assert pictures(out)[-1][1][TOP + 430, RIGHT + 250].min() > 200
 
 
 def test_name_of_the_comparison_comes_from_the_input(clip, tmp_path, capsys):
@@ -201,10 +244,17 @@ def test_json_keeps_the_file_name_in_any_console(clip):
 def test_broken_text_recognition_is_not_a_clean_result(clip, monkeypatch, capsys):
     def engine():
         def run(*_, **__):
-            raise RuntimeError("onnx went away")
+            raise RuntimeError("Traceback (most recent call last):\n  File x\nFail: onnx went away\n")
 
         return run
 
     monkeypatch.setattr(text, "_engine", engine)
     assert cli.main(["check", str(clip(LOW, seconds=1)), "--json"]) == 2
-    assert "text recognition failed" in json.loads(capsys.readouterr().out)["error"]
+    assert json.loads(capsys.readouterr().out)["error"] == "text recognition failed: Fail: onnx went away"
+
+
+@pytest.mark.parametrize("args", [["fix", "."], ["check", "."], ["fix", "{clip}", "-o", "."]])
+def test_folder_instead_of_a_file(clip, args, capsys):
+    path = str(clip(seconds=0.5))
+    assert cli.main([a.replace("{clip}", path) for a in args] + ["--json"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]

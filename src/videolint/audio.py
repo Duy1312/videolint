@@ -103,6 +103,12 @@ def correction(path: Path, level: Loudness, start: float = 0.0) -> str:
     return base + min(tries)[2]
 
 
+def over(path: Path, seconds: float) -> bool:
+    """True when the sound track has nothing left at `seconds`, not even silence."""
+    rest = ["-af", f"atrim=start={seconds:.6f}:duration=0.1", "-f", "f32le", "-"]
+    return not ffmpeg(["-i", path, "-map", "0:a:0", *rest]).stdout
+
+
 def silent_until(path: Path, seconds: float) -> bool:
     """True only when every audio sample before `seconds` is exactly zero, or there is none."""
     done = ffmpeg(["-i", path, "-map", "0:a:0", "-af", f"atrim=end={seconds:.4f}", "-f", "f32le", "-"])

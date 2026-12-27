@@ -105,8 +105,8 @@ def run(args: argparse.Namespace) -> int:
             print("run `videolint fix` to repair it" if a.findings else "nothing to fix")
         return 1 if a.findings else 0
 
-    out = getattr(args, "output", None) or source.with_name(f"{source.stem}.fixed.mp4")
-    comparison = None if args.no_compare else out.with_name(f"{source.stem}.before-after.mp4")
+    out = getattr(args, "output", None) or source.parent / f"{source.stem}.fixed.mp4"
+    comparison = None if args.no_compare else out.parent / f"{source.stem}.before-after.mp4"
     if args.command == "demo":
         plan_paths(source, out, comparison, args.force)
         if source.exists() and not args.force:

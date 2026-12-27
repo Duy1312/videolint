@@ -7,16 +7,15 @@ import os
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from difflib import SequenceMatcher
 from pathlib import Path
 
 from . import audio, opening, reframe
 from .audio import Loudness
 from .compare import make_comparison
-from .media import Probe, VideolintError, check_complete, ffmpeg, frame_stamps, frames_at, probe
+from .media import Probe, VideolintError, ffmpeg, frames_at, probe
 from .opening import BlackOpening
 from .reframe import Transform
-from .text import MIN_HEIGHT, Reading, TextBox, read_closer, read_frames, read_text, same_line, sample_times
+from .text import MIN_HEIGHT, Reading, TextBox, read_closer, read_frames, read_text, sample_times
 from .zones import Rect, covered_fraction, is_covered, touches, zones_for
 
 CONTAINERS = (".mp4", ".mov", ".m4v")
@@ -25,7 +24,6 @@ CHECK_FRAMES = 24
 FOUND_AGAIN = 0.5  # share of the place where a line must be, that is covered by text read there
 FRESH_FRAMES = 3  # with fewer unread frames than this, read every frame instead
 SAME_TIME = 0.002
-SAME_WORDS = 0.6  # OCR reads one caption a little differently from frame to frame
 
 
 @dataclass
@@ -106,7 +104,6 @@ def quiet(_: str) -> None:
 
 def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) -> Analysis:
     info = probe(path)
-    check_complete(path)
     zones = zones_for(platforms)
     found: list[Finding] = []
     notes: list[str] = []
@@ -122,7 +119,7 @@ def check(path: Path, platforms: list[str], say: Callable[[str], None] = quiet) 
         notes.append(f"{info.width}x{info.height} is not 9:16: text against app buttons not checked")
     elif picture:
         say("reading the text on screen")
-        reading = read_text(path, info, sample_times(info.duration))
+        reading = read_text(path, info, sample_times(info.end, info.start))
         covered = [box for box in reading.boxes if is_covered(box.rect, zones)]
         if covered:
             frames = len({box.t for box in covered})
@@ -220,9 +217,14 @@ def temporary_beside(target: Path) -> Path:
 
 
 def render(
-    source: Path, out: Path, a: Analysis, move: Transform | None, black: BlackOpening | None, sound: str
+    source: Path,
+    out: Path,
+    a: Analysis,
+    move: Transform | None,
+    black: BlackOpening | None,
+    sound: str | None,
 ) -> None:
-    """`sound` is the audio filter; empty means that the sound is copied as it is."""
+    """`sound` is the audio filter; empty means that the sound is copied as it is, None that there is none."""
     info, inputs, graph, video = a.info, ["-i", source], [], "0:V:0"
     trim = black.seconds if black and black.silent else 0.0
     with tempfile.TemporaryDirectory(prefix="videolint-") as folder:
@@ -252,7 +254,7 @@ def render(
             command += ["-fps_mode", "passthrough", "-enc_time_base:v", "demux"]
         else:
             command += ["-map", "0:V:0", "-c:v", "copy"]
-        if info.has_audio:
+        if info.has_audio and sound is not None:
             command += ["-map", "0:a:0"]
             command += ["-af", sound, *audio.AAC] if sound else ["-c:a", "copy"]
         ffmpeg([*command, "-movflags", "+faststart", out])
@@ -262,20 +264,6 @@ def spread(items: list, count: int) -> list:
     if len(items) <= count:
         return items
     return [items[int((i + 0.5) * len(items) / count)] for i in range(count)]
-
-
-def captions(boxes: list[TextBox]) -> list[list[TextBox]]:
-    """Group the readings of one caption: same line, about the same words, at different times."""
-    groups: list[list[TextBox]] = []
-    for box in boxes:
-        for group in groups:
-            alike = SequenceMatcher(None, group[0].text.lower(), box.text.lower()).ratio() >= SAME_WORDS
-            if alike and same_line(group[0], box, 0.025) and all(box.t != other.t for other in group):
-                group.append(box)
-                break
-        else:
-            groups.append([box])
-    return groups
 
 
 @dataclass
@@ -291,14 +279,20 @@ class TextCheck:
 
 
 def check_text(
-    out: Path, a: Analysis, hidden: list[TextBox], move: Transform, trim: float, seen: set[float]
+    out: Path,
+    info: Probe,
+    a: Analysis,
+    hidden: list[TextBox],
+    move: Transform,
+    trim: float,
+    seen: set[float],
 ) -> TextCheck:
     """Read the finished file: on frames not used to work out the move, and wherever text was hidden before."""
-    info, stamps = probe(out), frame_stamps(out)
-    fresh = [t for t in stamps if all(abs(t + trim - s) > SAME_TIME for s in seen)]
+    fresh = [t for t in info.stamps if all(abs(t + trim - s) > SAME_TIME for s in seen)]
     exhaustive = len(fresh) < FRESH_FRAMES
-    times = stamps if exhaustive else spread(fresh, CHECK_FRAMES)
-    reading = read_text(out, info, times, MIN_HEIGHT * move.scale)
+    usable = list(info.stamps) if exhaustive else fresh
+    times = usable if exhaustive else spread(fresh, CHECK_FRAMES)
+    reading = read_text(out, info, times, MIN_HEIGHT * move.scale, usable)
     covered = [b for b in reading.boxes if is_covered(b.rect, a.zones)]
     seen.update(t + trim for t in reading.seen)
 
@@ -316,9 +310,7 @@ def check_text(
                 return True
         return False
 
-    # A single frame can be misread, so a caption counts as found when one of its readings is found again.
-    ok = {id(box) for box in hidden if again(box)}
-    lost = [group[0].text for group in captions(hidden) if not any(id(box) in ok for box in group)]
+    lost = list(dict.fromkeys(box.text for box in hidden if not again(box)))
     return TextCheck(covered, lost, len(reading.times), exhaustive)
 
 
@@ -352,19 +344,23 @@ def fix(
         return result
     trim = black.seconds if black and black.silent else 0.0
 
-    sound = ""
-    if a.info.has_audio and (level or trim or a.info.audio_codec not in COPYABLE_AUDIO):
+    sound: str | None = ""
+    if a.info.has_audio and trim and audio.over(source, trim):
+        sound = None
+        result.notes.append("the sound track ends inside the black that was cut, so the new file has none")
+    elif a.info.has_audio and (level or trim or a.info.audio_codec not in COPYABLE_AUDIO):
         say("working out the sound")
         sound = audio.correction(source, audio.measure(source, trim) if trim else a.loudness, trim)
     temporary = temporary_beside(out)
     try:
         say("writing the fixed video")
         render(source, temporary, a, move, black, sound)
+        made = probe(temporary)
         if move:
             say("reading the fixed video")
             seen = set(a.reading.seen)
             hidden = list(a.covered)
-            seen_text = check_text(temporary, a, hidden, move, trim, seen)
+            seen_text = check_text(temporary, made, a, hidden, move, trim, seen)
             if seen_text.still_covered:
                 missed = [TextBox(b.t + trim, b.text, move.invert(b.rect)) for b in seen_text.still_covered]
                 rects += [b.rect for b in missed]
@@ -374,14 +370,15 @@ def fix(
                     say("adjusting and writing it once more")
                     move = again
                     render(source, temporary, a, move, black, sound)
-                    seen_text = check_text(temporary, a, hidden, move, trim, seen)
+                    made = probe(temporary)
+                    seen_text = check_text(temporary, made, a, hidden, move, trim, seen)
             _judge_text(text, seen_text, move)
             result.verification = {
                 "frames_read": seen_text.frames,
                 "frames": "all" if seen_text.exhaustive else "not used for the fix",
             }
         if black:
-            still = opening.detect(temporary, probe(temporary))
+            still = opening.detect(temporary, made)
             dark.status = "remains" if still else "fixed"
             dark.result = (
                 "still starts black" if still else "cut" if trim else "first picture held over it, sound kept"
