@@ -1,0 +1,31 @@
+name: The zones do not match my app
+description: An app covers text that videolint calls clear, or videolint moves text that no app covers.
+labels: [zones]
+body:
+  - type: dropdown
+    id: app
+    attributes:
+      label: App
+      options: [TikTok, Instagram Reels, YouTube Shorts]
+    validations:
+      required: true
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: >
+        A full-screen screenshot of a video in the normal feed, uncropped, with the buttons visible.
+        Cover names and faces if you like. It is the most useful thing you can send.
+    validations:
+      required: true
+  - type: input
+    id: phone
+    attributes:
+      label: Phone, app version and date
+      placeholder: Pixel 9, TikTok 41.2, December 2026
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
