@@ -1,0 +1,25 @@
+name: Wrong result or crash
+description: Text was missed, something that is not a caption was reported, or the fixed video is wrong.
+body:
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and output
+      description: Run it again with `--json` and paste everything. Remove file names you want to keep private.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What should have happened
+      description: A screenshot of one frame helps a lot. For missed text, say which language it is in.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      description: The output of `videolint --version`, and Windows, macOS or Linux.
+    validations:
+      required: true
