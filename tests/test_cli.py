@@ -39,10 +39,10 @@ def test_text_it_cannot_read_is_named(clip, capsys):
     assert "ignored as asked: '(text it cannot read)'" in capsys.readouterr().out
 
 
-def test_what_may_be_a_short_word_gets_a_note(clip, capsys):
+def test_what_may_be_text_gets_a_note(clip, capsys):
     box = "drawbox=x=160:y=500:w=24:h=30:c=white:t=5"
     assert cli.main(["check", str(clip(filters=box))]) == 0
-    assert "may be a very short word: look at 0.0 s, 0.5 s, 1.0 s, ..." in capsys.readouterr().out
+    assert "may be text: look at 0.0 s, 0.5 s, 1.0 s, ..." in capsys.readouterr().out
 
 
 def test_ignore(clip, capsys):

@@ -83,18 +83,44 @@ def test_shape_of_what_cannot_be_read(monkeypatch, width, others, read, expected
     assert (first.text, first.unsure) == ("", expected == "unsure")
 
 
-@pytest.mark.parametrize("beside, found", [("unsure", 1), ("text", 1), ("elsewhere", 0)])
-def test_short_word_seen_once(clip, monkeypatch, beside, found):
-    """A shape can be sure in one frame and unsure in the next. That is no reason to forget it."""
+def test_no_frame_is_looked_at_twice(clip, monkeypatch):
+    find, times = text.find_text, []
+
+    def count(t, *rest):
+        times.append(t)
+        return find(t, *rest)
+
+    monkeypatch.setattr(text, "find_text", count)
+    read(clip(Words("Then the ships", 0.8, 0.95, 1.8, flip=True)))
+    assert len(times) == 6  # seen twice: a third frame beside them would change nothing
+    times.clear()
+    read(clip(Words("Then the ships", 0.8, 0, 0.1), seconds=0.6, fps=10, name="short.mp4"))
+    assert len(times) == len(set(times))
+
+
+@pytest.mark.parametrize(
+    "samples, beside, expected",
+    [
+        (1, "unread", "unsure"),
+        (1, "unsure", "unsure"),  # a shape can be sure in one frame and unsure in the next
+        (1, "elsewhere", "dropped"),
+        (2, "unread", "unsure"),
+        (3, "unread", "text"),
+    ],
+)
+@pytest.mark.parametrize("words", ["", "eadac"], ids=["unread", "misread"])
+def test_little_seen_of_what_it_cannot_read(clip, monkeypatch, words, samples, beside, expected):
+    """Patterns on clothes and medals pass for text in a frame or two. Captions stay, or come back."""
     path = clip()
     info = probe(path)
-    once = info.shown(sample_times(info.end, info.start)[2])
-    around = neighbours(once, info, list(info.stamps))
+    sampled = [info.shown(t) for t in sample_times(info.end, info.start)]
+    shown = sampled[2 : 2 + samples]
+    around = {n for t in shown for n in neighbours(t, info, list(info.stamps))}
     place, away = (0.4, 0.78, 0.5, 0.82), (0.4, 0.3, 0.5, 0.34)
 
     def find(t, frame, *_):
-        if t == once:
-            return [TextBox(t, "", place)]
+        if t in shown:
+            return [TextBox(t, words if t == shown[0] else "", place)]
         return (
             [TextBox(t, "", away if beside == "elsewhere" else place, beside == "unsure")]
             if t in around
@@ -102,7 +128,9 @@ def test_short_word_seen_once(clip, monkeypatch, beside, found):
         )
 
     monkeypatch.setattr(text, "find_text", find)
-    assert len(read(path).boxes) == found
+    reading = read(path)
+    assert len(reading.boxes) == (samples if expected == "text" else 0)
+    assert len(reading.unsure) == (samples if expected == "unsure" else 0)
 
 
 @pytest.mark.parametrize(

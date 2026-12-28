@@ -21,7 +21,7 @@ there and render again. The picture keeps its full size that way.
 - Each hidden line is in `findings[].before.covered` with its time `t`, its `text`, and `rect` = left, top, right, bottom
   as fractions of the frame.
 - An empty `text` means a line in a script that the model cannot read. Its place is still right.
-- `notes` may name moments where something could be a very short word. Look at those frames yourself.
+- `notes` may name moments where something could be text. Look at those frames yourself.
 - Keep text between 9 % and 73 % of the height, and left of 84 % of the width.
 - Loudness target: -14 LUFS, true peak under -1 dBTP.
 

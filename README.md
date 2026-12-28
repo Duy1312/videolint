@@ -78,9 +78,12 @@ that is the second look at the finished file.
   text it cannot read. Use `--ignore` for those.
 - It looks at up to 60 moments of the video. In a one-minute video, a caption that shows for less than a second can be
   missed.
-- Tested on real videos in English and Vietnamese. In Russian, Arabic, Hebrew, Hindi, Thai and Korean it finds the lines
-  without being able to read them, tested on made-up clips only. The report then says `(text it cannot read)`. A word of
-  one to three letters in those scripts may only get a note, and a few are missed.
+- Tested on real videos in English and Vietnamese. In Russian, Arabic, Hindi, Thai and Korean it finds the lines without
+  being able to read them. Of 18 real shorts with such lines under the interface it fixed 13, was `not sure` about 3, and
+  2 had no room for a fix. Hebrew was tested on a made-up clip only. The report then says
+  `(text it cannot read)`.
+- A line it cannot read moves the picture only when it is in the same place in three of the moments looked at. Seen less
+  often, it may as well be a pattern on a dress, so it only gets a note. So does a word of one to three letters.
 - Picture fixes need a 9:16 video with an even width and height, and are skipped for HDR. Sound is fixed in any video whose picture fits
   into an mp4 or mov as it is.
 - Only the first sound track is kept.
