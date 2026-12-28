@@ -8,7 +8,7 @@ import threading
 import unicodedata
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 
@@ -25,6 +25,7 @@ KEYS = 3  # with this many other shapes under WIDE on the same row, it is a row 
 UNREAD = "(text it cannot read)"
 MIN_HEIGHT = 0.012  # of the frame height; smaller text is unreadable on a phone anyway
 NEIGHBOUR = 0.2  # seconds
+OFTEN = 3  # sampled frames; what it cannot read is a caption when it is in the same place this many times
 WORKERS = max(1, min(6, (os.cpu_count() or 4) * 3 // 8))  # with 2 threads each: fastest measured
 MOST_SAMPLES = 60
 
@@ -36,7 +37,7 @@ class TextBox:
     t: float
     text: str  # empty when there is text that the model cannot read
     rect: Rect
-    unsure: bool = False  # it cannot be read, and may be something else than text
+    unsure: bool = False  # it may be something else than text
 
     @property
     def label(self) -> str:
@@ -137,14 +138,14 @@ def ignorer(ignore: Sequence[str]) -> Callable[[TextBox], bool]:
 
 
 def read_closer(t: float, frame: np.ndarray, place: Rect) -> list[TextBox]:
-    """Read only the strip around `place`. Small text missed in the whole frame is found this way."""
+    """Look only at the strip around `place`. Small text missed in the whole frame is found this way."""
     height = frame.shape[0]
     middle = (place[1] + place[3]) / 2 * height
     top, bottom = max(0, round(middle - 0.1 * height)), min(height, round(middle + 0.1 * height))
     start, share = top / height, (bottom - top) / height
     return [
-        TextBox(t, b.text, (b.rect[0], start + b.rect[1] * share, b.rect[2], start + b.rect[3] * share))
-        for b in read_frame(t, frame[top:bottom])
+        replace(b, rect=(b.rect[0], start + b.rect[1] * share, b.rect[2], start + b.rect[3] * share))
+        for b in find_text(t, frame[top:bottom])
     ]
 
 
@@ -152,6 +153,10 @@ def read_closer(t: float, frame: np.ndarray, place: Rect) -> list[TextBox]:
 def _pool() -> ThreadPoolExecutor:
     """One pool for the whole run: each of its threads keeps the model it has loaded."""
     return ThreadPoolExecutor(WORKERS)
+
+
+def find_frames(frames: list[tuple[float, np.ndarray]]) -> list[list[TextBox]]:
+    return list(_pool().map(lambda item: find_text(*item), frames))
 
 
 def read_frames(frames: list[tuple[float, np.ndarray]], shortest: int = SHORTEST) -> list[list[TextBox]]:
@@ -191,27 +196,46 @@ def read_text(
 ) -> Reading:
     """Text laid over the video at the given times. Signs inside a moving shot are left out.
 
+    What it cannot read and sees only once or twice may as well be a pattern on clothes, so that is unsure.
+
     `usable`: the frames that may be looked at besides those asked for; all of them by default.
     """
     asked = sorted({info.shown(t) for t in times})
     around = {t: neighbours(t, info, list(info.stamps) if usable is None else usable) for t in asked}
     frames = frames_at(path, info, sorted({*asked, *(n for near in around.values() for n in near)}))
 
-    def find(times: list[float]) -> list[list[TextBox]]:
-        return list(_pool().map(lambda t: find_text(t, frames[t][1]), times))
+    def find(times: list[float]) -> dict[float, list[TextBox]]:
+        return dict(zip(times, find_frames([(t, frames[t][1]) for t in times])))
 
-    large = [box for group in find(asked) for box in group if box.rect[3] - box.rect[1] >= min_height]
+    found = find(asked)
+    large = [box for t in asked for box in found[t] if box.rect[3] - box.rect[1] >= min_height]
     boxes = [box for box in large if not box.unsure]
+    often = min(OFTEN, len(asked))
 
-    once = [b for b in boxes if not any(o.t != b.t and same_line(b, o, 0.025) for o in boxes)]
-    look = sorted({n for b in once for n in around[b.t]})
-    nearby = dict(zip(look, find(look)))  # with the unsure ones: a short word can be on the edge of either
+    def seen_again(box: TextBox) -> tuple[bool, bool]:
+        """Is the line in another sample too? And is it proven: there often, or read twice?"""
+        times = {box.t}
+        for other in boxes:
+            if other.t != box.t and same_line(box, other, 0.025):
+                times.add(other.t)
+                if len(times) >= often or (box.text and other.text):
+                    return True, True
+        return len(times) > 1, len(times) >= often
 
-    def stays(box: TextBox) -> bool:
-        """A caption stays put for a moment; a sign in a moving shot does not. Kept when nothing can tell."""
+    known = [(box, *seen_again(box)) for box in boxes]
+    # Look beside a frame only where that can still change the answer.
+    open_ones = [box for box, again, proven in known if not again or (box.text and not proven)]
+    look = sorted({n for box in open_ones for n in around[box.t]} - set(asked))
+    found |= find(look)
+
+    kept, unsure = [], [b for b in large if b.unsure]
+    for box, again, proven in known:
         near = around[box.t]
-        return not near or any(same_line(box, other, 0.01) for n in near for other in nearby[n])
-
-    dropped = {id(b) for b in once if not stays(b)}
-    kept = [b for b in boxes if id(b) not in dropped]
-    return Reading(kept, asked, sorted({*asked, *look}), [b for b in large if b.unsure])
+        beside = [o for n in near for o in found.get(n, []) if same_line(box, o, 0.01)]
+        if near and not beside and not again:
+            continue  # a caption stays put for a moment; a sign in a moving shot does not
+        if proven or (box.text and (not near or any(o.text for o in beside))):
+            kept.append(box)
+        else:
+            unsure.append(replace(box, unsure=True))
+    return Reading(kept, asked, sorted({*asked, *look}), unsure)

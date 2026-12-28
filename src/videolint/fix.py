@@ -20,9 +20,9 @@ from .text import (
     MIN_HEIGHT,
     Reading,
     TextBox,
+    find_frames,
     ignorer,
     read_closer,
-    read_frames,
     read_text,
     sample_times,
 )
@@ -194,7 +194,7 @@ def _about_unsure(reading: Reading, zones: list[Rect], where: str = "") -> list[
     if not times:
         return []
     when = ", ".join(f"{t:.1f} s" for t in times[:3]) + (", ..." if len(times) > 3 else "")
-    return [f"{where}app buttons hide something that may be a very short word: look at {when}"]
+    return [f"{where}app buttons hide something that may be text: look at {when}"]
 
 
 def _loudness_problem(level: Loudness) -> str:
@@ -352,14 +352,14 @@ def check_text(
 
     wanted = sorted({max(0.0, b.t - trim) for b in hidden})
     frames = frames_at(out, info, wanted)
-    found = dict(zip(wanted, read_frames([(t, frames[t][1]) for t in wanted])))
+    found = dict(zip(wanted, find_frames([(t, frames[t][1]) for t in wanted])))
 
     def again(box: TextBox) -> bool:
         """Is there text where this box must have gone? Also notes text there that is still covered."""
         t, place = max(0.0, box.t - trim), move.apply(box.rect)
         for read in (lambda: found[t], lambda: read_closer(t, frames[t][1], place)):
             there = [other for other in read() if touches(other.rect, place)]
-            still = [o for o in there if is_covered(o.rect, a.zones) and not a.ignored(o)]
+            still = [o for o in there if not o.unsure and is_covered(o.rect, a.zones) and not a.ignored(o)]
             covered.extend(o for o in still if o not in covered)
             if covered_fraction(place, [o.rect for o in there]) >= FOUND_AGAIN:
                 return True

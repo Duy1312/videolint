@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import av
@@ -6,7 +7,7 @@ import numpy as np
 import pytest
 from conftest import GOOD_SOUND, Words, packets, pictures, sound, stamps
 
-from videolint import audio, fix
+from videolint import audio, fix, text
 from videolint.media import VideolintError, ffmpeg, probe
 from videolint.text import Reading, TextBox
 from videolint.zones import PLATFORMS
@@ -45,6 +46,46 @@ def test_hidden_text_it_cannot_read(clip, tmp_path):
     assert status(result) == {"text": "fixed"}
     assert {b["text"] for b in result.findings[0].before["covered"]} == {""}
     assert fix.check(tmp_path / "out.mp4", ALL).findings == []
+
+
+def test_pattern_seen_in_two_frames_does_not_move_the_picture(clip):
+    a = fix.check(clip(Words("Then the ships", 0.8, 0.95, 1.8, flip=True)), ALL)
+    assert a.findings == []
+    assert "app buttons hide something that may be text: look at 1.0 s, 1.5 s" in a.notes
+
+
+def test_line_that_looks_less_like_text_after_the_move_is_found_again(clip, monkeypatch):
+    """The second look asks only if it is still there."""
+    find = text.find_text
+
+    def doubt(t, frame, *rest):
+        return [replace(b, unsure=b.unsure or b.middle < 0.75) for b in find(t, frame, *rest)]
+
+    monkeypatch.setattr(text, "find_text", doubt)
+    result = repair(clip(Words("Then the ships", 0.8, flip=True)))
+    assert status(result) == {"text": "fixed"}
+
+
+@pytest.mark.parametrize("unsure, expected", [(True, "fixed"), (False, "remains")])
+def test_only_what_is_surely_text_counts_as_still_hidden(clip, monkeypatch, unsure, expected):
+    """A shape over the new place of the line that reaches down to the edge."""
+    find = fix.find_frames
+
+    def larger(frames):
+        return [[replace(b, rect=(*b.rect[:3], 1.0), unsure=unsure) for b in g] for g in find(frames)]
+
+    monkeypatch.setattr(fix, "find_frames", larger)
+    assert status(repair(clip(LOW))) == {"text": expected}
+
+
+@pytest.mark.parametrize(
+    "seconds, end, frames", [(3, 0.45, 0), (3, 0.95, 0), (3, 1.45, 3), (0.5, 9, 1), (1, 9, 2)]
+)
+def test_slideshow_with_text_it_cannot_read(clip, seconds, end, frames):
+    """Two pictures a second, so that no other picture is near enough to compare with."""
+    a = fix.check(clip(Words("Then the ships", 0.8, 0, end, flip=True), seconds=seconds, fps=2), ALL)
+    assert len({b.t for b in a.covered}) == frames
+    assert bool(a.reading.unsure) is (frames == 0)
 
 
 def test_ignored_label_stays_and_the_caption_is_moved(clip, tmp_path):
@@ -392,9 +433,11 @@ def test_second_try_fails(clip, monkeypatch):
 
 def lose(monkeypatch, word, close=True):
     """`word` cannot be read any more in the finished file; with close=False, only not in the whole frame."""
-    frames, closer = fix.read_frames, fix.read_closer
+    frames, closer = fix.find_frames, fix.read_closer
     monkeypatch.setattr(
-        fix, "read_frames", lambda items: [[b for b in g if word not in b.text] for g in frames(items)]
+        fix,
+        "find_frames",
+        lambda *a, **k: [[b for b in g if word not in b.text] for g in frames(*a, **k)],
     )
     if close:
         monkeypatch.setattr(fix, "read_closer", lambda *a: [b for b in closer(*a) if word not in b.text])
