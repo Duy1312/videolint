@@ -59,8 +59,9 @@ leaves out every such line at once, so use it only when no caption is in a scrip
 
 Exit code: 0 clean or all fixed, 1 problems remain, 2 could not run. That makes `videolint check` usable in CI.
 
-On a 16-thread laptop, a 60-second 1080x1920 clip takes 45 to 55 seconds, with the before/after clip. About a third of
-that is the second look at the finished file.
+On a 16-thread laptop, a 60-second 1080x1920 clip took 45 to 55 seconds in version 0.1.1, with the before/after clip.
+Finding the text costs about a fifth more since then. On the same laptop, busy with other work, it took two to three
+minutes. About a third of the time is the second look at the finished file.
 
 ## Limits
 
@@ -80,8 +81,8 @@ that is the second look at the finished file.
   missed.
 - Tested on real videos in English and Vietnamese. In Russian, Arabic, Hindi, Thai and Korean it finds the lines without
   being able to read them. Of 18 real shorts with such lines under the interface it fixed 13, was `not sure` about 3, and
-  2 had no room for a fix. Hebrew was tested on a made-up clip only. The report then says
-  `(text it cannot read)`.
+  2 had no room for a fix. Hebrew was tested on a made-up clip only. The report calls such a
+  line `(text it cannot read)`.
 - A line it cannot read moves the picture only when it is in the same place in three of the moments looked at. Seen less
   often, it may as well be a pattern on a dress, so it only gets a note. So does a word of one to three letters.
 - Picture fixes need a 9:16 video with an even width and height, and are skipped for HDR. Sound is fixed in any video whose picture fits
